@@ -19,8 +19,10 @@ android {
         applicationId = "com.rustmius.android"
         minSdk = 34
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        val relVer = System.getenv("RUSTMIUS_VERSION")?.removePrefix("v")?.takeIf { it.isNotBlank() } ?: "3.4.1"
+        val parts = relVer.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
+        versionCode = (parts.getOrElse(0) { 3 } * 10000) + (parts.getOrElse(1) { 4 } * 100) + parts.getOrElse(2) { 1 }
+        versionName = relVer
         ndk { abiFilters += "arm64-v8a" }
     }
     if (!signing.isEmpty) signingConfigs.create("release") {

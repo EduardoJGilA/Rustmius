@@ -24,6 +24,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 base64 = "0.23"
+sha2 = "0.10"
 tracing = "0.1"
 russh-sftp = "4.0.0"
 

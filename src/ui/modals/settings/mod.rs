@@ -44,6 +44,9 @@ pub struct SettingsModalState {
     pub sync_busy: bool,
     pub sync_status: Option<String>,
     pub sync_error: Option<String>,
+    pub update_available: Option<crate::core::updater::UpdateInfo>,
+    pub update_busy: bool,
+    pub update_status: Option<String>,
 }
 
 impl Default for SettingsModalState {
@@ -61,6 +64,9 @@ impl Default for SettingsModalState {
             sync_busy: false,
             sync_status: None,
             sync_error: None,
+            update_available: None,
+            update_busy: false,
+            update_status: None,
         }
     }
 }
@@ -73,6 +79,8 @@ pub enum SyncUiAction {
     ToggleAutoSync(bool),
     ToggleAutoUnlock(bool),
     Disconnect,
+    CheckUpdates,
+    InstallUpdate(crate::core::updater::UpdateInfo),
 }
 
 use crate::ui::components::toggle::toggle_switch;
@@ -288,7 +296,7 @@ pub fn render_settings_modal(
             painter.text(
                 pos2(side_rect.right() - 18.0, side_rect.bottom() - 22.0),
                 Align2::RIGHT_CENTER,
-                env!("CARGO_PKG_VERSION"),
+                crate::core::updater::current_version(),
                 theme::regular(12.0),
                 theme::text_muted(),
             );
@@ -380,6 +388,78 @@ pub fn render_settings_modal(
                                             state.lang_menu_open = !state.lang_menu_open;
                                         }
                                         lang_anchor = Some(sel_rect);
+                                    },
+                                );
+                            });
+                        });
+
+                        ui.add_space(14.0);
+
+                        settings_card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&*t!("update_title"))
+                                            .font(theme::semibold(13.5))
+                                            .color(theme::text_primary()),
+                                    );
+                                    let subtitle = if let Some(info) = &state.update_available {
+                                        t!("update_available", version = &info.version).into_owned()
+                                    } else if let Some(status) = &state.update_status {
+                                        status.clone()
+                                    } else {
+                                        format!("v{}", crate::core::updater::current_version())
+                                    };
+                                    ui.label(
+                                        RichText::new(subtitle).font(theme::regular(12.0)).color(
+                                            if state.update_available.is_some() {
+                                                theme::ACCENT_GREEN
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        ),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(info) = state.update_available.clone() {
+                                            let btn = egui::Button::new(
+                                                RichText::new(&*t!("update_now"))
+                                                    .font(theme::semibold(12.0))
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(theme::ACCENT_GREEN)
+                                            .corner_radius(CornerRadius::same(7))
+                                            .min_size(vec2(110.0, 30.0));
+                                            if ui
+                                                .add_enabled(!state.update_busy, btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                action = SyncUiAction::InstallUpdate(info);
+                                            }
+                                        }
+                                        let check_label = if state.update_busy {
+                                            t!("update_checking")
+                                        } else {
+                                            t!("update_check")
+                                        };
+                                        let check_btn = egui::Button::new(
+                                            RichText::new(&*check_label)
+                                                .font(theme::medium(12.0))
+                                                .color(theme::text_primary()),
+                                        )
+                                        .fill(theme::shade(16))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(vec2(120.0, 30.0));
+                                        if ui
+                                            .add_enabled(!state.update_busy, check_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            action = SyncUiAction::CheckUpdates;
+                                        }
                                     },
                                 );
                             });

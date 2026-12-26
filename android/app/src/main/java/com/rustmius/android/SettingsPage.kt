@@ -1,5 +1,7 @@
 package com.rustmius.android
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,6 +38,9 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import uniffi.rustmius_mobile.Rustmius
 import uniffi.rustmius_mobile.ThemeItem
 
@@ -65,12 +70,114 @@ internal fun SettingsPage(appearance: Appearance, core: Rustmius, modifier: Modi
         Section(R.string.sync)
         Sync(core, changed)
         val context = LocalContext.current
-        val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+        val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "3.4.1" }
+        Section(R.string.updates_title)
+        Updates(version)
         Text(
-            "Rustmius $version", Modifier.padding(20.dp), style = MaterialTheme.typography.bodySmall,
+            "Rustmius v$version", Modifier.padding(20.dp), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+
+private fun parseVer(v: String): List<Int> =
+    v.trim().removePrefix("v").substringBefore("-").split(".").map { it.toIntOrNull() ?: 0 }
+
+private fun isNewerVersion(remote: String, local: String): Boolean {
+    val r = parseVer(remote)
+    val l = parseVer(local)
+    for (i in 0 until maxOf(r.size, l.size)) {
+        val rv = r.getOrElse(i) { 0 }
+        val lv = l.getOrElse(i) { 0 }
+        if (rv != lv) return rv > lv
+    }
+    return false
+}
+
+@Composable
+private fun Updates(currentVersion: String) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var checked by remember { mutableStateOf(false) }
+    var newVersion by remember { mutableStateOf<String?>(null) }
+    var downloadUrl by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun check() {
+        if (busy) return
+        busy = true
+        error = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = URL("https://api.github.com/repos/EduardoJGilA/Rustmius/releases/latest")
+                        .openConnection() as HttpURLConnection
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 10_000
+                    conn.setRequestProperty("Accept", "application/vnd.github+json")
+                    conn.setRequestProperty("User-Agent", "Rustmius-Android/$currentVersion")
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val json = JSONObject(body)
+                    val tag = json.optString("tag_name")
+                    val htmlUrl = json.optString("html_url")
+                    var apkUrl = htmlUrl
+                    val assets = json.optJSONArray("assets")
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val a = assets.getJSONObject(i)
+                            if (a.optString("name") == "rustmius-android-arm64.apk") {
+                                apkUrl = a.optString("browser_download_url", htmlUrl)
+                                break
+                            }
+                        }
+                    }
+                    tag to apkUrl
+                }
+            }
+            res.fold(
+                onSuccess = { (tag, url) ->
+                    checked = true
+                    if (isNewerVersion(tag, currentVersion)) {
+                        newVersion = tag.removePrefix("v")
+                        downloadUrl = url
+                    } else {
+                        newVersion = null
+                        downloadUrl = null
+                    }
+                },
+                onFailure = { error = it.message ?: "Error" },
+            )
+            busy = false
+        }
+    }
+
+    Column(Modifier.padding(horizontal = 20.dp), Arrangement.spacedBy(10.dp)) {
+        error?.let { Problem(it) }
+        val statusText = when {
+            newVersion != null -> stringResource(R.string.update_available, newVersion!!)
+            checked -> stringResource(R.string.update_up_to_date)
+            else -> "v$currentVersion"
+        }
+        Text(
+            statusText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (newVersion != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(::check, enabled = !busy) {
+                Text(stringResource(if (busy) R.string.update_checking else R.string.update_check))
+            }
+            downloadUrl?.let { url ->
+                Button({
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }) {
+                    Text(stringResource(R.string.update_download))
+                }
+            }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    }
+}
 
 @Composable
 private fun Import(core: Rustmius, changed: () -> Unit) {
