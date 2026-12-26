@@ -29,21 +29,14 @@ Rustmius aims to be a fast, native, open-source SSH client and server management
 
 ---
 
-## Next Up (Short-Term Polish)
+## Completed Extensions & Phase 2: DevOps & Server Management
 
-- [ ] Global Quick Command Palette (`Ctrl+K`) to jump to any host, snippet, or tunnel from anywhere in the app
-- [ ] Sync with a random 256-bit key shared via QR code (stronger than deriving solely from a master password)
-- [ ] Per-host terminal theme and font overrides
-
----
-
-## Phase 2: DevOps & Server Management
-
-Agentless server management over the existing SSH connection:
-
-- [ ] **Resource Monitoring UI**: Real-time graphical overview of CPU, RAM, disk, and network usage directly inside a session.
-- [ ] **Docker & Systemd Management**: Inspect running/stopped containers and services, view logs, and start/stop/restart in one click.
-- [ ] **Quick Server Actions**: Disk usage breakdown, open ports, and active processes without typing repetitive commands.
+- [x] Global Quick Command Palette (`Ctrl+Shift+K` / `Cmd+K`) to jump to any host, snippet, tunnel, or view from anywhere in the app
+- [x] Sync with a random 256-bit key (`rmk1:...`) shared via native QR code
+- [x] Per-host terminal theme and font size overrides
+- [x] **Resource Monitoring UI**: Agentless real-time graphical overview of CPU, RAM, disk, uptime, and network usage directly alongside any SSH session
+- [x] **Docker & Systemd Management**: Inspect running/stopped containers and services with one-click start/stop/restart
+- [x] **Quick Server Actions**: Top CPU/RAM processes and open listening ports without typing repetitive commands
 
 ---
 

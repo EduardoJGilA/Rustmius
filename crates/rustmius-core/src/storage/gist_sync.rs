@@ -6,8 +6,9 @@ use crate::storage::store::{
 use crate::storage::{Group, Host, Vault};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use chrono::{DateTime, Utc};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -19,6 +20,13 @@ pub const GIST_FILENAME: &str = "rustmius-vault.enc";
 const GIST_DESCRIPTION: &str = "Rustmius Encrypted Vault";
 const GITHUB_API: &str = "https://api.github.com/gists";
 const USER_AGENT: &str = concat!("Rustmius/", env!("CARGO_PKG_VERSION"));
+
+/// Generates a 256-bit random sync key (`rmk1:<base64url>`) suitable for QR code sharing.
+pub fn generate_random_sync_key() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("rmk1:{}", B64URL.encode(bytes))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {

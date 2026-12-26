@@ -60,6 +60,19 @@ impl RustmiusApp {
         }
     }
 
+    pub(super) fn toggle_forward(&mut self, id: Uuid, ctx: &egui::Context) {
+        let is_running = self
+            .forwards
+            .runs
+            .get(&id)
+            .is_some_and(|r| r.handle.is_some());
+        if is_running {
+            self.stop_forward(id);
+        } else {
+            self.start_forward(id, ctx);
+        }
+    }
+
     fn start_forward(&mut self, id: Uuid, ctx: &egui::Context) {
         let Some(rule) = self.vault.forwards.iter().find(|r| r.id == id).cloned() else {
             return;

@@ -1176,6 +1176,52 @@ fn render_sync_vault_tab(
                         &mut state.show_password,
                         false,
                     );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button(&*t!("sync_qr_generate")).clicked() {
+                            let key = crate::storage::gist_sync::generate_random_sync_key();
+                            state.password_input = key.clone();
+                            state.confirm_password_input = key;
+                            state.show_password = true;
+                        }
+                        if state.password_input.starts_with("rmk1:")
+                            && ui.small_button(&*t!("sync_qr_copy")).clicked()
+                        {
+                            ui.ctx().copy_text(state.password_input.clone());
+                        }
+                    });
+                    if state.password_input.starts_with("rmk1:")
+                        && let Ok(code) = qrcode::QrCode::new(state.password_input.as_bytes())
+                    {
+                        ui.add_space(8.0);
+                        let modules = code.width();
+                        let quiet = 2usize;
+                        let cell = 4.0_f32;
+                        let size = (modules + quiet * 2) as f32 * cell;
+                        let (qr_rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(qr_rect, CornerRadius::same(6), Color32::WHITE);
+                        for y in 0..modules {
+                            for x in 0..modules {
+                                if code[(x, y)] == qrcode::Color::Dark {
+                                    let r = Rect::from_min_size(
+                                        pos2(
+                                            qr_rect.left() + (x + quiet) as f32 * cell,
+                                            qr_rect.top() + (y + quiet) as f32 * cell,
+                                        ),
+                                        vec2(cell, cell),
+                                    );
+                                    p.rect_filled(r, 0.0, Color32::BLACK);
+                                }
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&*t!("sync_qr_hint"))
+                                .font(theme::regular(11.5))
+                                .color(theme::text_muted()),
+                        );
+                    }
                 }
 
                 if let Some(status) = &state.sync_status {
