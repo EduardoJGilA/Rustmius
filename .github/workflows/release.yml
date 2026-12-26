@@ -66,6 +66,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Stage binary
@@ -111,6 +113,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Stage binary
@@ -254,6 +258,8 @@ jobs:
           "$SDKMANAGER" "platforms;android-37.1" "ndk;30.0.16248370"
 
       - name: Build Rust mobile library
+        env:
+          RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
         run: ./android/build-rust.sh
 
       - name: Configure release signing
@@ -279,6 +285,8 @@ jobs:
 
       - name: Build release APK
         working-directory: android
+        env:
+          RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
         run: ./gradlew :app:assembleRelease
 
       - name: Stage APK

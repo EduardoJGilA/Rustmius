@@ -162,6 +162,14 @@ struct CsvImportDialog {
     message: Option<String>,
 }
 
+enum UpdateOutcome {
+    Checked(
+        Result<Option<crate::core::updater::UpdateInfo>, String>,
+        bool,
+    ),
+    Installed(Result<(), String>),
+}
+
 struct ActiveMonitor {
     tab_id: Uuid,
     title: String,
@@ -219,6 +227,7 @@ pub struct RustmiusApp {
     logs: LogsState,
     command_palette: CommandPaletteState,
     monitor: Option<ActiveMonitor>,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateOutcome>>,
     term_snippets_open: Option<Uuid>,
     term_snippets_query: String,
     csv_import: Option<CsvImportDialog>,
@@ -378,6 +387,7 @@ impl RustmiusApp {
             logs: LogsState::default(),
             command_palette: CommandPaletteState::default(),
             monitor: None,
+            update_rx: None,
             term_snippets_open: None,
             term_snippets_query: String::new(),
             csv_import: None,
@@ -399,6 +409,7 @@ impl RustmiusApp {
             share_start_rx,
         };
         app.pull_if_auto_sync(&cc.egui_ctx);
+        app.spawn_update_check(cc.egui_ctx.clone(), false);
         if let Some(gh) = &app.app_settings.multiplayer_github {
             cc.egui_ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::unique("titlebar_share_github_input"), gh.clone());
@@ -865,6 +876,90 @@ impl RustmiusApp {
         ));
         tab.reconnect_to = Some(host);
         tab.state = TabConnectionState::Connecting;
+    }
+
+    pub(super) fn spawn_update_check(&mut self, ctx: egui::Context, manual: bool) {
+        if self.settings_modal.update_busy {
+            return;
+        }
+        if manual {
+            self.settings_modal.update_busy = true;
+            self.settings_modal.update_status = Some(t!("update_checking").into_owned());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.rt.spawn(async move {
+            let res = crate::core::updater::check_for_update(
+                crate::core::updater::current_version(),
+                crate::core::updater::default_platform_asset(),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateOutcome::Checked(res, manual));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn spawn_update_install(
+        &mut self,
+        info: crate::core::updater::UpdateInfo,
+        ctx: egui::Context,
+    ) {
+        if self.settings_modal.update_busy {
+            return;
+        }
+        self.settings_modal.update_busy = true;
+        self.settings_modal.update_status = Some(t!("update_downloading").into_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.rt.spawn(async move {
+            let dest = std::env::temp_dir().join("rustmius-update");
+            let res = match crate::core::updater::download_and_verify(&info, &dest).await {
+                Ok(path) => {
+                    crate::core::updater::launch_installer(&path).map_err(|e| format!("{e:#}"))
+                }
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(UpdateOutcome::Installed(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_update_events(&mut self) {
+        let mut done = false;
+        if let Some(rx) = &self.update_rx
+            && let Ok(outcome) = rx.try_recv()
+        {
+            done = true;
+            self.settings_modal.update_busy = false;
+            match outcome {
+                UpdateOutcome::Checked(Ok(Some(info)), _) => {
+                    self.settings_modal.update_available = Some(info);
+                    self.settings_modal.update_status = None;
+                }
+                UpdateOutcome::Checked(Ok(None), manual) => {
+                    self.settings_modal.update_available = None;
+                    if manual {
+                        self.settings_modal.update_status =
+                            Some(t!("update_up_to_date").into_owned());
+                    }
+                }
+                UpdateOutcome::Checked(Err(err), manual) => {
+                    if manual {
+                        self.settings_modal.update_status = Some(err);
+                    }
+                }
+                UpdateOutcome::Installed(Ok(())) => {
+                    self.settings_modal.update_status = Some(t!("update_launching").into_owned());
+                }
+                UpdateOutcome::Installed(Err(err)) => {
+                    self.settings_modal.update_status = Some(err);
+                }
+            }
+        }
+        if done {
+            self.update_rx = None;
+        }
     }
 
     fn toggle_monitor(&mut self, tab_id: Uuid, host: Host, ctx: &egui::Context) {
@@ -1468,6 +1563,7 @@ impl eframe::App for RustmiusApp {
         self.drain_sftp_events(ctx);
         self.drain_forward_events();
         self.drain_monitor_events();
+        self.drain_update_events();
         self.drain_sync_events(ctx);
         while let Ok(uri) = self.ipc_rx.try_recv() {
             self.pending_ipc_uris.push_back(uri);

@@ -122,4 +122,10 @@
     <string name="find_none">Sin coincidencias</string>
     <string name="find_older">Coincidencia anterior</string>
     <string name="find_newer">Coincidencia siguiente</string>
+    <string name="updates_title">Actualizaciones</string>
+    <string name="update_check">Buscar actualizaciones</string>
+    <string name="update_checking">Buscando…</string>
+    <string name="update_up_to_date">Ya tienes la última versión</string>
+    <string name="update_available">Versión v%1$s disponible</string>
+    <string name="update_download">Descargar APK</string>
 </resources>

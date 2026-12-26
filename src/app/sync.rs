@@ -415,6 +415,12 @@ impl RustmiusApp {
                 self.settings_modal.sync_status = None;
                 self.settings_modal.sync_error = None;
             }
+            SyncUiAction::CheckUpdates => {
+                self.spawn_update_check(ctx.clone(), true);
+            }
+            SyncUiAction::InstallUpdate(info) => {
+                self.spawn_update_install(info, ctx.clone());
+            }
             SyncUiAction::None => {}
         }
     }
