@@ -121,7 +121,7 @@ After each update macOS may ask again for access to the saved vault key. Choose 
 | Split the screen with another session, or undo it | `Cmd+D` | `Ctrl+Shift+D` |
 | Go to a tab by position | `Cmd+1`…`Cmd+9` | `Ctrl+1`…`Ctrl+9` |
 | Copy the selection | `Cmd+C` | `Ctrl+Shift+C` |
-| Select and copy in programs that use the mouse (tmux, vim, Claude Code) | `Shift`+drag | `Shift`+drag |
+| Select and copy in programs that use the mouse (tmux, vim, htop) | `Shift`+drag | `Shift`+drag |
 
 ### Running Tests
 

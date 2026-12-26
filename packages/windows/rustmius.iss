@@ -1,6 +1,6 @@
 #define MyAppName "Rustmius"
 #define MyAppPublisher "Rustmius"
-#define MyAppURL "https://github.com/Cleboost/Rustmius"
+#define MyAppURL "https://github.com/EduardoJGilA/Rustmius"
 #define MyAppExeName "rustmius.exe"
 #define MyAppProtocol "rustmius"
 
