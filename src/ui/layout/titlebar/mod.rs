@@ -32,8 +32,19 @@ pub enum ActiveTab {
     Session(Uuid),
 }
 
+/// Second session shown beside the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitWith {
+    /// A new one, to the same host.
+    New,
+    Session(Uuid),
+    Nothing,
+}
+
 pub enum TitlebarAction {
     None,
+    FindText,
+    Split(SplitWith),
     Select(ActiveTab),
     CloseSession(Uuid),
     CopyShareLink(Uuid),
@@ -52,6 +63,8 @@ pub struct SessionTabView<'a> {
     pub is_sharing: bool,
     pub peer_count: usize,
     pub is_connected: bool,
+    /// Whether another session to the same host can be opened.
+    pub can_repeat: bool,
 }
 
 fn paint_gradient(painter: &Painter, rect: Rect) {
@@ -81,6 +94,7 @@ pub fn render_titlebar(
     menu_open: &mut bool,
     lang: Language,
     gist_sync: GistSyncState,
+    split: bool,
 ) -> TitlebarAction {
     let mut action = TitlebarAction::None;
     let rect = ui.max_rect();
@@ -102,11 +116,17 @@ pub fn render_titlebar(
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
 
-    let left = rect.left();
-    let right = rect.right();
+    // Full screen hides the traffic lights, so their room is given back.
+    let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+    let left = rect.left()
+        + if fullscreen {
+            0.0
+        } else {
+            theme::TITLEBAR_LEFT_INSET
+        };
     let cy = rect.center().y;
-    let tab_top = rect.top() + 9.0;
-    let tab_bot = rect.top() + 39.0;
+    let tab_top = cy - 15.0;
+    let tab_bot = cy + 15.0;
 
     // Hamburger menu button
     let ham = Rect::from_center_size(pos2(left + 22.0, cy), vec2(30.0, 30.0));
@@ -127,20 +147,56 @@ pub fn render_titlebar(
         *menu_open = !*menu_open;
     }
     let settings_label = t!("menu_settings");
-    if let Some(0) = render_popover_menu(
+    // What the menu offers for the session on screen, in the order of its entries.
+    let mut offers: Vec<(String, &str, SplitWith)> = Vec::new();
+    let current = sessions.iter().find(|s| active == ActiveTab::Session(s.id));
+    if let Some(current) = current {
+        if split {
+            let label = t!("split_close").into_owned();
+            offers.push((label, regular::X, SplitWith::Nothing));
+        } else {
+            if current.can_repeat {
+                let label = t!("split_new").into_owned();
+                offers.push((label, regular::COLUMNS, SplitWith::New));
+            }
+            for other in sessions.iter().filter(|s| s.id != current.id).take(8) {
+                let title: String = other.title.chars().take(20).collect();
+                let label = t!("split_with", title = title).into_owned();
+                offers.push((label, regular::COLUMNS, SplitWith::Session(other.id)));
+            }
+        }
+    }
+    let find_label = t!("term_find");
+    let mut entries = Vec::new();
+    if current.is_some() {
+        let icon = MenuIcon::Phosphor(regular::SEARCH, IconStyle::Regular);
+        entries.push(MenuEntry::item(1, icon, &find_label, false));
+        for (i, (label, glyph, _)) in offers.iter().enumerate() {
+            let icon = MenuIcon::Phosphor(glyph, IconStyle::Regular);
+            entries.push(MenuEntry::item(2 + i, icon, label, false));
+        }
+        entries.push(MenuEntry::Separator);
+    }
+    entries.push(MenuEntry::item(
+        0,
+        MenuIcon::Phosphor(regular::GEAR, IconStyle::Regular),
+        &settings_label,
+        active == ActiveTab::Settings,
+    ));
+    let width = if current.is_some() { 280.0 } else { 170.0 };
+    if let Some(id) = render_popover_menu(
         ui.ctx(),
         "titlebar_menu_popover",
         ham,
-        170.0,
+        width,
         menu_open,
-        &[MenuEntry::item(
-            0,
-            MenuIcon::Phosphor(regular::GEAR, IconStyle::Regular),
-            &settings_label,
-            active == ActiveTab::Settings,
-        )],
+        &entries,
     ) {
-        action = TitlebarAction::Select(ActiveTab::Settings);
+        action = match id {
+            0 => TitlebarAction::Select(ActiveTab::Settings),
+            1 => TitlebarAction::FindText,
+            n => TitlebarAction::Split(offers[n - 2].2),
+        };
     }
 
     // Vaults tab
@@ -194,10 +250,13 @@ pub fn render_titlebar(
     );
     let cloud_tooltip = match (gist_sync, lang) {
         (GistSyncState::Disabled, Language::Fr) => "Synchronisation Gist désactivée",
+        (GistSyncState::Disabled, Language::Es) => "Sincronización con Gist desactivada",
         (GistSyncState::Disabled, Language::En) => "Gist sync disabled",
         (GistSyncState::Syncing, Language::Fr) => "Synchronisation Gist en cours…",
+        (GistSyncState::Syncing, Language::Es) => "Sincronizando con Gist…",
         (GistSyncState::Syncing, Language::En) => "Syncing with Gist…",
         (GistSyncState::Synced, Language::Fr) => "Synchronisé avec Gist",
+        (GistSyncState::Synced, Language::Es) => "Sincronizado con Gist",
         (GistSyncState::Synced, Language::En) => "Synced with Gist",
     };
     ui.interact(
@@ -216,80 +275,15 @@ pub fn render_titlebar(
     let (share_anchor, share_toggled_this_frame) = tabs::render_tab_strip(
         ui,
         &painter,
-        rect,
+        Rect::from_min_max(pos2(left, rect.top()), rect.max),
         active,
         sessions,
         &mut open_share_session,
         &mut action,
     );
 
-    // Right side: notifications + window controls
-    let btn = |dx: f32| Rect::from_center_size(pos2(right - dx, cy), vec2(32.0, 32.0));
-    let _ = icon_button_at(
-        ui,
-        &painter,
-        btn(127.0),
-        "tb_bell",
-        regular::BELL,
-        IconStyle::Regular,
-        15.0,
-        false,
-        true,
-        false,
-    );
-    if icon_button_at(
-        ui,
-        &painter,
-        btn(91.0),
-        "tb_min",
-        regular::MINUS,
-        IconStyle::Regular,
-        14.0,
-        false,
-        true,
-        false,
-    )
-    .clicked()
-    {
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-    }
-    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    let max_glyph = if maximized {
-        regular::COPY
-    } else {
-        regular::SQUARE
-    };
-    if icon_button_at(
-        ui,
-        &painter,
-        btn(55.0),
-        "tb_max",
-        max_glyph,
-        IconStyle::Regular,
-        13.0,
-        false,
-        true,
-        false,
-    )
-    .clicked()
-    {
-        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-    }
-    if icon_button_at(
-        ui,
-        &painter,
-        btn(19.0),
-        "tb_close",
-        regular::X,
-        IconStyle::Regular,
-        14.0,
-        false,
-        true,
-        true,
-    )
-    .clicked()
-    {
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+    if !theme::NATIVE_CONTROLS {
+        render_window_controls(ui, &painter, rect);
     }
 
     if let Some((sid, anchor_right, _session_title)) = share_anchor {
@@ -312,4 +306,29 @@ pub fn render_titlebar(
     }
 
     action
+}
+
+/// Minimize, maximize and close, for platforms where the window has no native frame.
+fn render_window_controls(ui: &mut Ui, painter: &Painter, rect: Rect) {
+    let ctx = ui.ctx().clone();
+    let mut button = |dx: f32, id: &str, glyph: &str, size: f32, close: bool| {
+        let r = Rect::from_center_size(pos2(rect.right() - dx, rect.center().y), vec2(32.0, 32.0));
+        let style = IconStyle::Regular;
+        icon_button_at(ui, painter, r, id, glyph, style, size, false, true, close).clicked()
+    };
+    if button(91.0, "tb_min", regular::MINUS, 14.0, false) {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+    }
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let glyph = if maximized {
+        regular::COPY
+    } else {
+        regular::SQUARE
+    };
+    if button(55.0, "tb_max", glyph, 13.0, false) {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    }
+    if button(19.0, "tb_close", regular::X, 14.0, true) {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
 }

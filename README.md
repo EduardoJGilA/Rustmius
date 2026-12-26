@@ -14,10 +14,13 @@
 - **High-Performance Terminal (`alacritty_terminal`)**: Full 256-color/truecolor ANSI rendering, mouse selection, smart `Ctrl+C`/Paste, copy-on-select, bright-bold, customizable font size, and native vector Unicode Braille rendering (for `btop` and TUI graphs).
 - **Host Manager & `~/.ssh/config` Discovery**: Grid & list views, sorting, quick-connect bar (`ssh user@host -p 2222`), and one-click import of unimported hosts detected from `~/.ssh/config`.
 - **End-to-End Encrypted Sync Vault (GitHub Gist)**: Optionally sync your hosts across machines via a private GitHub Gist (`rustmius-vault.enc`) encrypted locally with **AES-256-GCM + Argon2id**, conflict-free merging with deletion tombstones, and optional auto-unlock on startup.
-- **Multilingual UI**: Built-in English and French translations selectable in Settings → General.
-
-> [!NOTE]
-> **v3.0.0**: SSH host key verification (`~/.ssh/known_hosts` / TOFU prompt) and SFTP/Keychain/Snippets tabs are planned for upcoming 3.x releases.
+- **Encrypted Local Vault**: Hosts, passwords and keys are stored in `vault.enc` (AES-256-GCM). The key lives in the system keyring, or comes from a master password when there is none.
+- **Jump Hosts**: Connect through saved hosts, `ProxyJump` in `~/.ssh/config`, or `-J` in quick connect.
+- **Port Forwarding**: Saved local (`-L`), remote (`-R`) and SOCKS5 (`-D`) tunnels.
+- **Snippets**: Saved commands to insert or run in a terminal.
+- **Import from Termius**: Hosts, keys, tunnels and snippets. See [tools/termius](tools/termius/README.md).
+- **Android App (experimental)**: See [android](android/README.md).
+- **Multilingual UI**: Built-in English, French and Spanish, selectable in Settings → General.
 
 ---
 
@@ -98,18 +101,42 @@ cargo build --release
 ./target/release/rustmius
 ```
 
+### macOS
+
+With the Xcode command line tools and [Rust](https://rustup.rs) installed, this builds Rustmius and puts it in `/Applications`:
+
+```bash
+./packages/macos/install.sh
+```
+
+After each update macOS may ask again for access to the saved vault key. Choose **Always Allow**.
+
+### Keyboard Shortcuts
+
+| Action | macOS | Linux / Windows |
+|---|---|---|
+| Find a host or connect | `Cmd+K` or `Cmd+T` | `Ctrl+Shift+K` or `Ctrl+Shift+T` |
+| Close the session | `Cmd+W` | `Ctrl+Shift+W` |
+| Find text in the terminal | `Cmd+F` | `Ctrl+Shift+F` |
+| Split the screen with another session, or undo it | `Cmd+D` | `Ctrl+Shift+D` |
+| Go to a tab by position | `Cmd+1`…`Cmd+9` | `Ctrl+1`…`Ctrl+9` |
+| Copy the selection | `Cmd+C` | `Ctrl+Shift+C` |
+| Select and copy in programs that use the mouse (tmux, vim, Claude Code) | `Shift`+drag | `Shift`+drag |
+
 ### Running Tests
 
 ```bash
-cargo test
+cargo test --workspace
 ```
 
 ---
 
 ## 🏗️ Architecture
 
-- `src/core/`: Async SSH client (`russh` + `tokio`) and terminal emulator state (`alacritty_terminal`).
-- `src/storage/`: Local vault & settings persistence (`0600` permissions on Unix), `~/.ssh/config` parser, and E2E encrypted GitHub Gist sync engine.
+- `crates/rustmius-core/`: Everything independent of the interface, shared by desktop and Android: async SSH client (`russh` + `tokio`), SFTP, tunnels, terminal state (`alacritty_terminal`), encrypted vault, `~/.ssh/config` parser and Gist sync.
+- `crates/rustmius-mobile/`: Kotlin bindings to the core (`uniffi`).
+- `android/`: Android app (Kotlin, Jetpack Compose).
+- `src/core/`: Desktop-only serial, multiplayer and IPC.
 - `src/ui/`: Custom frameless Termius-inspired `egui` interface with Inter typography and Phosphor icons.
 - `src/i18n.rs`: Compile-time checked English & French localization tables.
 

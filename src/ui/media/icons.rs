@@ -67,7 +67,11 @@ pub mod regular {
     pub const BRAND_GITHUB: &str = "\u{ec1c}"; // brand-github
     pub const BRACKETS_CURLY: &str = "\u{ebcc}"; // braces
     pub const CALENDAR: &str = "\u{ea53}"; // calendar
+    pub const CARET_RIGHT: &str = "\u{ea61}"; // chevron-right
+    pub const CARET_UP: &str = "\u{ea62}"; // chevron-up
     pub const CARET_DOWN: &str = "\u{ea5f}"; // chevron-down
+    pub const COLUMNS: &str = "\u{ead4}"; // layout-columns
+    pub const FOLDER: &str = "\u{eaad}"; // folder
     pub const CHECK: &str = "\u{ea5e}"; // check
     pub const CLOCK: &str = "\u{ea70}"; // clock
     pub const CLOUD: &str = "\u{ea76}"; // cloud
@@ -92,6 +96,7 @@ pub mod regular {
     pub const PLUS: &str = "\u{eb0b}"; // plus
     pub const SEARCH: &str = "\u{eb1c}"; // search
     pub const SHARE_FAT: &str = "\u{eb21}"; // share
+    pub const SORT: &str = "\u{eb5a}"; // arrows-sort
     pub const SQUARE: &str = "\u{eb2c}"; // square
     pub const SQUARES_FOUR: &str = "\u{edba}"; // layout-grid
     pub const TAG: &str = "\u{10096}"; // tag
