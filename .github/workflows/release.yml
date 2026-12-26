@@ -38,16 +38,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact_name: rustmius-windows-x86_64.exe
             bin_name: rustmius.exe
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: rustmius-macos-aarch64
-            bin_name: rustmius
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: rustmius-macos-x86_64
-            bin_name: rustmius
 
     steps:
       - name: Checkout
@@ -85,8 +75,51 @@ jobs:
           if [ "${{ runner.os }}" != "Windows" ]; then strip "${{ matrix.bin_name }}" || true; fi
           mv "${{ matrix.bin_name }}" "${{ matrix.artifact_name }}"
 
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
+
+  build-macos:
+    name: Build (${{ matrix.name }})
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-aarch64
+            target: aarch64-apple-darwin
+            artifact_name: rustmius-macos-aarch64
+          - name: macos-x86_64
+            target: x86_64-apple-darwin
+            artifact_name: rustmius-macos-x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage binary
+        run: |
+          cd target/${{ matrix.target }}/release
+          strip rustmius || true
+          mv rustmius "${{ matrix.artifact_name }}"
+
       - name: Package Rustmius.app
-        if: runner.os == 'macOS'
         env:
           RUSTMIUS_BIN: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
         run: |
@@ -265,7 +298,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build, deb, windows-installer, android]
+    needs: [build, build-macos, deb, windows-installer, android]
+    if: always() && needs.build.result == 'success' && needs.deb.result == 'success' && needs.windows-installer.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
