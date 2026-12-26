@@ -35,6 +35,7 @@ use crate::ui::views::hosts::{
 };
 use crate::ui::views::hosts::{HostModalAction, HostModalState, render_host_panel};
 use crate::ui::views::hosts::{SerialModalAction, SerialModalState, render_serial_panel};
+use crate::ui::views::logs::{LogCategory, LogLevel, LogsAction, LogsState, render_logs_view};
 use crate::ui::views::sftp::{PaneViewInfo, SftpViewAction, render_sftp_view};
 use crate::ui::views::terminal::bar::{TERM_BAR_H, TermBarAction, render_terminal_bar};
 use crate::ui::views::terminal::search::{TerminalSearch, render_search};
@@ -203,6 +204,7 @@ pub struct RustmiusApp {
     sftp: SftpTabState,
     forwards: forwards::ForwardsState,
     snippets: crate::ui::views::snippets::SnippetsState,
+    logs: LogsState,
     term_snippets_open: Option<Uuid>,
     term_snippets_query: String,
     csv_import: Option<CsvImportDialog>,
@@ -359,6 +361,7 @@ impl RustmiusApp {
             sftp: SftpTabState::new(),
             forwards: Default::default(),
             snippets: Default::default(),
+            logs: LogsState::default(),
             term_snippets_open: None,
             term_snippets_query: String::new(),
             csv_import: None,
@@ -1024,6 +1027,12 @@ impl RustmiusApp {
                                 } else {
                                     "SSH session established.".to_string()
                                 };
+                                self.logs.push(
+                                    LogCategory::Ssh,
+                                    LogLevel::Success,
+                                    &tab.title,
+                                    &msg,
+                                );
                                 tab.logs.push(msg);
                             }
                             SshEvent::OsDetected(os) => {
@@ -1076,6 +1085,12 @@ impl RustmiusApp {
                                     );
                                 }
                                 tab.logs.push(format!("Error: {err}"));
+                                self.logs.push(
+                                    LogCategory::Ssh,
+                                    LogLevel::Error,
+                                    &tab.title,
+                                    err.clone(),
+                                );
                                 let err_label = if tab.is_guest {
                                     t!("mp_error_label")
                                 } else {
@@ -1097,6 +1112,12 @@ impl RustmiusApp {
                                     );
                                 }
                                 tab.logs.push("Session closed.".to_string());
+                                self.logs.push(
+                                    LogCategory::Ssh,
+                                    LogLevel::Info,
+                                    &tab.title,
+                                    "Session closed.",
+                                );
                                 tab.terminal.feed_bytes(
                                     format!(
                                         "\r\n\x1b[33m[{}]\x1b[0m\r\n",
@@ -1174,6 +1195,12 @@ impl RustmiusApp {
                                     &mut self.pending_join_requests,
                                 );
                                 tab.logs.push(format!("Error: {err}"));
+                                self.logs.push(
+                                    LogCategory::Ssh,
+                                    LogLevel::Error,
+                                    &tab.title,
+                                    err.clone(),
+                                );
                                 tab.terminal.feed_bytes(
                                     format!("\r\n\x1b[31m[Serial] {err}\x1b[0m\r\n").as_bytes(),
                                 );
@@ -2041,10 +2068,11 @@ impl eframe::App for RustmiusApp {
                     NavSection::KnownHosts => {
                         self.render_known_hosts_view(ui, ctx);
                     }
-                    NavSection::Logs => placeholder(
-                        ui,
-                        &format!("{} — {}", &*t!("nav_logs"), &*t!("coming_soon")),
-                    ),
+                    NavSection::Logs => {
+                        if matches!(render_logs_view(ui, &mut self.logs), LogsAction::CopyAll) {
+                            ctx.copy_text(self.logs.format_all());
+                        }
+                    }
                 },
             });
         self.handle_host_action(host_action, ctx);
