@@ -253,8 +253,8 @@ mod tests {
     #[test]
     fn computes_sha256_hex() {
         assert_eq!(
-            sha256_hex(b"rustmius"),
-            "68a015c0e8999935f1a968598a427f086472c3a403c4e24441a82e083d093c46"
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 }
