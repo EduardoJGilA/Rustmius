@@ -264,53 +264,81 @@ pub(super) fn render_file_panel(
     // Quick-action icon buttons pinned to the right of the nav bar
     let mut tool_right = nav_rect.right() - 10.0;
     let tool_cy = nav_rect.center().y;
-    let mut quick_tool = |id_tag: &str, glyph: &str, tip: &str, active: bool, enabled: bool| -> bool {
-        tool_right -= 26.0;
-        let btn = Rect::from_center_size(pos2(tool_right + 13.0, tool_cy), vec2(24.0, 24.0));
-        let resp = ui.interact(
-            btn,
-            panel_id.with(id_tag),
-            if enabled { Sense::click() } else { Sense::hover() },
-        );
-        let resp = if enabled {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else {
-            resp
-        };
-        let resp = resp.on_hover_text(tip);
-        if enabled && (resp.hovered() || active) {
-            let bg = if active {
-                theme::accent().gamma_multiply(0.2)
+    let mut quick_tool =
+        |id_tag: &str, glyph: &str, tip: &str, active: bool, enabled: bool| -> bool {
+            tool_right -= 26.0;
+            let btn = Rect::from_center_size(pos2(tool_right + 13.0, tool_cy), vec2(24.0, 24.0));
+            let resp = ui.interact(
+                btn,
+                panel_id.with(id_tag),
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let resp = if enabled {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             } else {
-                theme::shade(16)
+                resp
             };
-            painter.rect_filled(btn, CornerRadius::same(5), bg);
-        }
-        let color = if !enabled {
-            theme::text_disabled()
-        } else if active || resp.hovered() {
-            theme::accent()
-        } else {
-            theme::text_muted()
+            let resp = resp.on_hover_text(tip);
+            if enabled && (resp.hovered() || active) {
+                let bg = if active {
+                    theme::accent().gamma_multiply(0.2)
+                } else {
+                    theme::shade(16)
+                };
+                painter.rect_filled(btn, CornerRadius::same(5), bg);
+            }
+            let color = if !enabled {
+                theme::text_disabled()
+            } else if active || resp.hovered() {
+                theme::accent()
+            } else {
+                theme::text_muted()
+            };
+            icons::paint(
+                painter,
+                btn.center(),
+                glyph,
+                14.0,
+                color,
+                IconStyle::Regular,
+            );
+            tool_right -= 2.0;
+            enabled && resp.clicked()
         };
-        icons::paint(painter, btn.center(), glyph, 14.0, color, IconStyle::Regular);
-        tool_right -= 2.0;
-        enabled && resp.clicked()
-    };
 
-    if quick_tool("q_refresh", regular::REFRESH, &t!("sftp_btn_refresh"), false, true) {
+    if quick_tool(
+        "q_refresh",
+        regular::REFRESH,
+        &t!("sftp_btn_refresh"),
+        false,
+        true,
+    ) {
         action = PanelAction::Refresh;
     }
     if quick_tool(
         "q_hidden",
-        if state.show_hidden { regular::EYE } else { regular::EYE_SLASH },
+        if state.show_hidden {
+            regular::EYE
+        } else {
+            regular::EYE_SLASH
+        },
         &t!("sftp_btn_hidden"),
         state.show_hidden,
         true,
     ) {
         state.show_hidden = !state.show_hidden;
     }
-    if quick_tool("q_mkdir", regular::PLUS, &t!("sftp_btn_new_folder"), false, true) {
+    if quick_tool(
+        "q_mkdir",
+        regular::PLUS,
+        &t!("sftp_btn_new_folder"),
+        false,
+        true,
+    ) {
         ui_state.dialog = Some(SftpDialog::NewFolder {
             side,
             parent_path: state.path.clone(),

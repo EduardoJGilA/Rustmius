@@ -570,22 +570,32 @@ fn render_host_card(
     let conn_rect = Rect::from_center_size(pos2(rect.right() - 80.0, rect.center().y), btn_sz);
 
     let edit_resp = ui
-        .interact(edit_rect, ui.scope_id().with((id_salt, "edit")), Sense::click())
+        .interact(
+            edit_rect,
+            ui.scope_id().with((id_salt, "edit")),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(&*t!("ctx_edit"));
     let sftp_resp = ui
-        .interact(sftp_rect, ui.scope_id().with((id_salt, "sftp")), Sense::click())
+        .interact(
+            sftp_rect,
+            ui.scope_id().with((id_salt, "sftp")),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(&*t!("ctx_sftp"));
     let conn_resp = ui
-        .interact(conn_rect, ui.scope_id().with((id_salt, "conn")), Sense::click())
+        .interact(
+            conn_rect,
+            ui.scope_id().with((id_salt, "conn")),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(&*t!("ctx_connect"));
 
-    let hovered = card_resp.hovered()
-        || edit_resp.hovered()
-        || sftp_resp.hovered()
-        || conn_resp.hovered();
+    let hovered =
+        card_resp.hovered() || edit_resp.hovered() || sftp_resp.hovered() || conn_resp.hovered();
     let show_actions = hovered || selected;
 
     crate::ui::components::card::paint_card_frame(ui.painter(), rect, hovered, selected);
@@ -740,7 +750,11 @@ fn render_host_card(
 
         // Edit button
         if edit_resp.hovered() {
-            painter.rect_filled(edit_rect, CornerRadius::same(theme::RADIUS_SM), theme::shade(20));
+            painter.rect_filled(
+                edit_rect,
+                CornerRadius::same(theme::RADIUS_SM),
+                theme::shade(20),
+            );
         }
         icons::paint(
             painter,
@@ -817,7 +831,11 @@ fn group_heading(ui: &mut Ui, name: &str, count: usize, hidden: bool) -> egui::R
 
     let line_x = pill_rect.right() + 10.0;
     if line_x < rect.right() - 4.0 {
-        painter.hline(line_x..=rect.right(), rect.center().y, Stroke::new(1.0, theme::separator()));
+        painter.hline(
+            line_x..=rect.right(),
+            rect.center().y,
+            Stroke::new(1.0, theme::separator()),
+        );
     }
 
     ui.interact(
@@ -954,13 +972,8 @@ fn render_cards(
                     && drag_state.target_idx == Some(idx);
                 let selected = selected_host_id == Some(host.id);
 
-                let resp = render_host_card(
-                    ui,
-                    host,
-                    rect,
-                    selected,
-                    view_mode == HostViewMode::List,
-                );
+                let resp =
+                    render_host_card(ui, host, rect, selected, view_mode == HostViewMode::List);
 
                 // Positions in a filtered list say nothing about the full order.
                 if resp.drag_started && !searching {

@@ -4,8 +4,8 @@ use crate::storage::snippet::Snippet;
 use crate::ui::media::icons::{self, IconStyle, regular};
 use crate::ui::theme;
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Order, Rect,
-    RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+    Align2, Area, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Order, Rect, RichText,
+    Sense, Stroke, StrokeKind, pos2, vec2,
 };
 use rust_i18n::t;
 use uuid::Uuid;
@@ -32,7 +32,10 @@ pub fn render_terminal_snippets_popover(
 
     let w = 320.0_f32.min((term_rect.width() - 16.0).max(200.0));
     let max_h = 310.0_f32.min((term_rect.height() - 16.0).max(150.0));
-    let anchor = pos2(term_rect.right() - w - 10.0, term_rect.bottom() - max_h - 6.0);
+    let anchor = pos2(
+        term_rect.right() - w - 10.0,
+        term_rect.bottom() - max_h - 6.0,
+    );
 
     let area_resp = Area::new(Id::unique(("term_snippets_popover", tab_id)))
         .order(Order::Foreground)
@@ -102,8 +105,8 @@ pub fn render_terminal_snippets_popover(
                             } else {
                                 for snip in matched {
                                     let row_w = ui.available_width();
-                                    let (rect, resp) = ui
-                                        .allocate_exact_size(vec2(row_w, 42.0), Sense::click());
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(vec2(row_w, 42.0), Sense::click());
                                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                                     let p = ui.painter();
                                     if resp.hovered() {
@@ -139,8 +142,16 @@ pub fn render_terminal_snippets_popover(
                                         egui::text::TextWrapping::truncate_at_width(max_tx);
                                     let cg = p.layout_job(c_job);
 
-                                    p.galley(pos2(rect.left() + 8.0, rect.top() + 5.0), tg, theme::TOPBAR_TEXT);
-                                    p.galley(pos2(rect.left() + 8.0, rect.top() + 22.0), cg, theme::DARK_MUTED);
+                                    p.galley(
+                                        pos2(rect.left() + 8.0, rect.top() + 5.0),
+                                        tg,
+                                        theme::TOPBAR_TEXT,
+                                    );
+                                    p.galley(
+                                        pos2(rect.left() + 8.0, rect.top() + 22.0),
+                                        cg,
+                                        theme::DARK_MUTED,
+                                    );
 
                                     icons::paint(
                                         p,
