@@ -1,33 +1,46 @@
+mod forwards;
 mod modals;
 mod quick_connect;
 mod sftp;
+mod shortcuts;
+mod snippets;
 mod sync;
 
 use crate::core::serial::{SerialConfig, SerialEvent, SerialSession, spawn_serial_session};
 use crate::core::ssh::{SshCommand, SshEvent, SshSession, spawn_ssh_session};
+use crate::core::term_theme;
 use crate::core::terminal::{TermEvent, TerminalState};
 use crate::storage::gist_sync::{SyncConfig, load_sync_config};
+use crate::storage::jump::resolve_target;
 use crate::storage::known_hosts::KnownHostEntry;
+use crate::storage::local_vault::{self, OsKeyring, VaultKey};
 use crate::storage::ssh_config::{find_unimported_ssh_hosts, import_ssh_config_into_vault};
 use crate::storage::store::{
     AppSettings, default_settings_path, default_sync_config_path, default_vault_path,
-    load_app_settings, load_plain_vault, save_app_settings, save_plain_vault,
+    load_app_settings, save_app_settings,
 };
 use crate::storage::{Host, HostSource, OsKind, Vault};
 use crate::ui::layout::background::paint_backdrop;
 use crate::ui::layout::sidebar::{NavSection, render_sidebar};
 use crate::ui::layout::titlebar::{
-    ActiveTab, GistSyncState, SessionTabView, TitlebarAction, render_titlebar,
+    ActiveTab, GistSyncState, SessionTabView, SplitWith, TitlebarAction, render_titlebar,
 };
 use crate::ui::modals::settings::{SettingsModalState, render_settings_modal};
 use crate::ui::theme;
-use crate::ui::views::connecting::{ConnectingAction, render_connecting_screen};
+use crate::ui::views::connecting::{
+    ConnectingAction, DisconnectedAction, render_connecting_screen, render_disconnected_bar,
+};
 use crate::ui::views::hosts::{
-    HostGridAction, HostSortMode, HostViewMode, render_host_grid, sort_hosts,
+    HostGridAction, HostSortMode, HostViewMode, focus_host_search, render_host_grid, sort_hosts,
 };
 use crate::ui::views::hosts::{HostModalAction, HostModalState, render_host_panel};
 use crate::ui::views::hosts::{SerialModalAction, SerialModalState, render_serial_panel};
 use crate::ui::views::sftp::{PaneViewInfo, SftpViewAction, render_sftp_view};
+use crate::ui::views::terminal::bar::{TERM_BAR_H, TermBarAction, render_terminal_bar};
+use crate::ui::views::terminal::search::{TerminalSearch, render_search};
+use crate::ui::views::terminal::snippets_popover::{
+    TermSnippetsAction, render_terminal_snippets_popover,
+};
 use crate::ui::views::terminal::{estimate_terminal_grid, render_terminal};
 use anyhow::Context;
 use chrono::Utc;
@@ -35,7 +48,9 @@ use egui::{Align2, CursorIcon, ResizeDirection, ViewportCommand};
 use modals::{PendingCredential, PendingHostKey};
 use quick_connect::parse_quick_connect;
 use rust_i18n::t;
+use rustmius_core::repaint::Repaint;
 use sftp::SftpTabState;
+use shortcuts::Shortcut;
 use std::path::PathBuf;
 use sync::{PushRequest, SyncEvent};
 use tokio::runtime::Runtime;
@@ -80,6 +95,8 @@ enum SessionTransport {
 struct TerminalTab {
     id: Uuid,
     host_id: Uuid,
+    /// What to connect to again after a disconnection. SSH sessions of our own only.
+    reconnect_to: Option<Host>,
     os: OsKind,
     source: HostSource,
     title: String,
@@ -92,6 +109,7 @@ struct TerminalTab {
     transport: SessionTransport,
     share_host: Option<crate::core::multiplayer::ShareHost>,
     share_starting: bool,
+    search: Option<TerminalSearch>,
     raw_history: Vec<u8>,
     is_guest: bool,
     guest_room_state:
@@ -123,15 +141,34 @@ enum PendingMultiplayerAction {
     JoinTicket(String),
 }
 
+/// What the user must resolve before the local vault can be used.
+enum VaultGate {
+    Open,
+    Unlock,
+    Create,
+    Failed { error: String, confirm_reset: bool },
+}
+
+#[derive(Default)]
+struct CsvImportDialog {
+    path: String,
+    /// Outcome of the last attempt.
+    message: Option<String>,
+}
+
 pub struct RustmiusApp {
     rt: Runtime,
     vault_path: PathBuf,
     sync_path: PathBuf,
     settings_path: PathBuf,
     vault: Vault,
+    vault_key: Option<VaultKey>,
+    vault_gate: VaultGate,
     ghost_hosts: Vec<Host>,
     nav: NavSection,
     active: ActiveTab,
+    /// Two sessions shown side by side, while either is the active tab.
+    split: Option<[Uuid; 2]>,
     quick_connect: String,
     empty_host_input: String,
     tabs: Vec<TerminalTab>,
@@ -151,6 +188,7 @@ pub struct RustmiusApp {
     app_settings: AppSettings,
     sync_locked: bool,
     unlock_password: String,
+    unlock_confirm: String,
     unlock_show_password: bool,
     unlock_error: Option<String>,
     sync_cfg: Option<SyncConfig>,
@@ -163,6 +201,11 @@ pub struct RustmiusApp {
     os_known_hosts_cache: Option<Vec<KnownHostEntry>>,
     pending_credentials: std::collections::VecDeque<PendingCredential>,
     sftp: SftpTabState,
+    forwards: forwards::ForwardsState,
+    snippets: crate::ui::views::snippets::SnippetsState,
+    term_snippets_open: Option<Uuid>,
+    term_snippets_query: String,
+    csv_import: Option<CsvImportDialog>,
     ipc_rx: std::sync::mpsc::Receiver<String>,
     pending_ipc_uris: std::collections::VecDeque<String>,
     pending_multiplayer: std::collections::VecDeque<PendingMultiplayerAction>,
@@ -180,8 +223,40 @@ pub struct RustmiusApp {
     )>,
 }
 
+/// Imports a Termius export (JSON) or a CSV file, returning a summary for the user.
+fn import_hosts_file(vault: &mut Vault, data: &[u8]) -> anyhow::Result<String> {
+    if data.trim_ascii_start().starts_with(b"{") {
+        let r = crate::storage::termius_import::import_termius(vault, data)?;
+        return Ok(t!(
+            "termius_result",
+            hosts = r.hosts,
+            keys = r.keys,
+            forwards = r.forwards,
+            snippets = r.snippets,
+            known_hosts = r.known_hosts,
+            duplicates = r.duplicates,
+            skipped = r.skipped
+        )
+        .into_owned());
+    }
+    let r = crate::storage::csv_import::import_csv(vault, data)?;
+    Ok(t!(
+        "csv_result",
+        added = r.added,
+        duplicates = r.duplicates,
+        skipped = r.skipped
+    )
+    .into_owned())
+}
+
+/// Wakes the interface from background tasks.
+fn repaint(ctx: &egui::Context) -> Repaint {
+    let ctx = ctx.clone();
+    Repaint::new(move || ctx.request_repaint())
+}
+
 fn resolve_startup_paths() -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
-    let vault_path = default_vault_path().context("Failed to resolve vault.json path")?;
+    let vault_path = default_vault_path().context("Failed to resolve vault.enc path")?;
     let sync_path = default_sync_config_path().context("Failed to resolve sync.enc path")?;
     let settings_path = default_settings_path().context("Failed to resolve settings.json path")?;
     Ok((vault_path, sync_path, settings_path))
@@ -190,35 +265,47 @@ fn resolve_startup_paths() -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
 impl RustmiusApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme::apply_termius_theme(&cc.egui_ctx);
         let rt = Runtime::new().context("Failed to start Tokio runtime")?;
         crate::ui::media::avatar::store_runtime_handle(&cc.egui_ctx, rt.handle().clone());
         let (vault_path, sync_path, settings_path) = resolve_startup_paths()?;
-        let app_settings = load_app_settings(&settings_path);
-        app_settings.language.apply();
+        let mut app_settings = load_app_settings(&settings_path);
+        crate::i18n::apply(app_settings.language);
+        theme::apply_termius_theme(&cc.egui_ctx, app_settings.theme);
         let mut sync_locked = sync_path.exists();
         let mut sync_cfg = None;
         let mut master_password = None;
-        let mut initial_pull = false;
+        let mut remembered = None;
+        if app_settings.auto_unlock || app_settings.auto_unlock_password.is_some() {
+            let (pw, plaintext_removable) = local_vault::sync_password(
+                &OsKeyring,
+                app_settings.auto_unlock_password.as_deref(),
+            );
+            remembered = pw;
+            if plaintext_removable {
+                app_settings.auto_unlock = true;
+                app_settings.auto_unlock_password = None;
+                if let Err(e) = save_app_settings(&settings_path, &app_settings) {
+                    tracing::error!("Failed to remove plaintext password from settings: {e:#}");
+                }
+            }
+        }
         if sync_locked
-            && let Some(pw) = &app_settings.auto_unlock_password
-            && let Ok(cfg) = load_sync_config(&sync_path, pw)
+            && let Some(pw) = remembered
+            && let Ok(cfg) = load_sync_config(&sync_path, &pw)
         {
-            initial_pull = cfg.auto_sync;
             sync_cfg = Some(cfg);
-            master_password = Some(Zeroizing::new(pw.clone()));
+            master_password = Some(pw);
             sync_locked = false;
         }
 
-        let vault = load_plain_vault(&vault_path).unwrap_or_else(|e| {
-            tracing::error!("Failed to load vault.json: {e:#}");
-            Vault::new()
-        });
-        if !vault_path.exists()
-            && let Err(e) = save_plain_vault(&vault_path, &vault)
-        {
-            tracing::error!("Failed to initialize vault.json: {e:#}");
-        }
+        let (vault, vault_key, vault_gate) =
+            Self::split_open_vault(local_vault::open(&vault_path, &OsKeyring));
+        // Benchmarks run unattended, without a keyring or anyone to type a password.
+        #[cfg(feature = "bench")]
+        let vault_gate = {
+            let _ = vault_gate;
+            VaultGate::Open
+        };
         let ghost_hosts = find_unimported_ssh_hosts(&vault);
         let (sync_tx, sync_rx) = mpsc::unbounded_channel();
         let (push_tx, push_rx) = mpsc::unbounded_channel::<PushRequest>();
@@ -232,6 +319,8 @@ impl RustmiusApp {
             sync_path,
             settings_path,
             vault,
+            vault_key,
+            vault_gate,
             ghost_hosts,
             nav: NavSection::Hosts,
             active: ActiveTab::Vaults,
@@ -245,6 +334,7 @@ impl RustmiusApp {
             serial_panel_open: false,
             view_mode: HostViewMode::Grid,
             view_menu_open: false,
+            split: None,
             sort_mode: app_settings.host_sort_mode,
             sort_menu_open: false,
             new_host_menu_open: false,
@@ -254,6 +344,7 @@ impl RustmiusApp {
             app_settings,
             sync_locked,
             unlock_password: String::new(),
+            unlock_confirm: String::new(),
             unlock_show_password: false,
             unlock_error: None,
             sync_cfg,
@@ -266,6 +357,11 @@ impl RustmiusApp {
             os_known_hosts_cache: None,
             pending_credentials: std::collections::VecDeque::new(),
             sftp: SftpTabState::new(),
+            forwards: Default::default(),
+            snippets: Default::default(),
+            term_snippets_open: None,
+            term_snippets_query: String::new(),
+            csv_import: None,
             ipc_rx: {
                 let (ipc_tx, ipc_rx) = std::sync::mpsc::channel();
                 let ctx_ipc = cc.egui_ctx.clone();
@@ -283,9 +379,7 @@ impl RustmiusApp {
             share_start_tx,
             share_start_rx,
         };
-        if initial_pull {
-            app.spawn_pull(cc.egui_ctx.clone());
-        }
+        app.pull_if_auto_sync(&cc.egui_ctx);
         if let Some(gh) = &app.app_settings.multiplayer_github {
             cc.egui_ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::unique("titlebar_share_github_input"), gh.clone());
@@ -293,7 +387,7 @@ impl RustmiusApp {
         }
         for arg in std::env::args().skip(1) {
             if let Some(ticket) = crate::core::multiplayer::parse_join_uri(&arg) {
-                if app.sync_locked {
+                if app.is_locked() {
                     app.pending_ipc_uris.push_back(arg);
                 } else if app.app_settings.multiplayer_nickname.is_some() {
                     app.open_shared_tab(&cc.egui_ctx, ticket);
@@ -333,20 +427,14 @@ impl RustmiusApp {
         let content_size = ctx.content_rect().size();
         let avail = egui::vec2(content_size.x, (content_size.y - 40.0).max(100.0));
         let (cols, rows) = estimate_terminal_grid(ctx, self.app_settings.text_size, avail);
-        let keychain_key = match &host.auth {
-            crate::storage::AuthMethod::Keychain { key_id } => {
-                self.vault.keys.iter().find(|k| k.id == *key_id).cloned()
-            }
-            _ => None,
-        };
+        let target = resolve_target(&self.vault, &self.ghost_hosts, &host);
         let ssh = spawn_ssh_session(
             self.rt.handle(),
-            host.clone(),
+            target,
             cols as u32,
             rows as u32,
             self.vault.known_hosts.clone(),
-            keychain_key,
-            ctx.clone(),
+            repaint(ctx),
         );
         let initial_log = format!(
             "Connecting to {}@{}:{}...",
@@ -355,6 +443,7 @@ impl RustmiusApp {
         self.tabs.push(TerminalTab {
             id,
             host_id: host.id,
+            reconnect_to: Some(host.clone()),
             os: host.os,
             source: host.source.clone(),
             title: host.label.clone(),
@@ -367,6 +456,7 @@ impl RustmiusApp {
             transport: SessionTransport::Ssh(ssh),
             share_host: None,
             share_starting: false,
+            search: None,
             raw_history: Vec::new(),
             is_guest: false,
             guest_room_state: None,
@@ -385,6 +475,7 @@ impl RustmiusApp {
         self.tabs.push(TerminalTab {
             id,
             host_id: Uuid::nil(),
+            reconnect_to: None,
             os: OsKind::Unknown,
             source: HostSource::Manual,
             title,
@@ -401,6 +492,7 @@ impl RustmiusApp {
             },
             share_host: None,
             share_starting: false,
+            search: None,
             raw_history: Vec::new(),
             is_guest: false,
             guest_room_state: None,
@@ -521,6 +613,48 @@ impl RustmiusApp {
         }
     }
 
+    fn render_csv_import_modal(&mut self, ctx: &egui::Context) {
+        use crate::ui::components::modal::{PromptResult, show_prompt_dialog};
+        let Some(dialog) = &mut self.csv_import else {
+            return;
+        };
+        let desc = t!("csv_desc");
+        let subtitle = dialog.message.as_deref().unwrap_or(&desc);
+        let result = show_prompt_dialog(
+            ctx,
+            "csv_import",
+            &t!("import_csv"),
+            Some(subtitle),
+            &mut dialog.path,
+            "~/termius.json",
+            &t!("import_btn"),
+            &t!("close"),
+            None,
+            true,
+        );
+        match result {
+            PromptResult::None => {}
+            PromptResult::Cancel => self.csv_import = None,
+            PromptResult::Submit => {
+                let path = crate::core::ssh::expand_tilde(dialog.path.trim());
+                let before = self.vault.clone();
+                let imported = std::fs::read(path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|data| import_hosts_file(&mut self.vault, &data));
+                match imported {
+                    Ok(message) => {
+                        dialog.message = Some(message);
+                        if self.vault != before {
+                            self.persist_vault(Some(ctx));
+                            self.ghost_hosts = find_unimported_ssh_hosts(&self.vault);
+                        }
+                    }
+                    Err(e) => dialog.message = Some(format!("{e:#}")),
+                }
+            }
+        }
+    }
+
     fn render_delete_host_modal(&mut self, ctx: &egui::Context) {
         let Some(delete_id) = self.pending_delete_host_id else {
             return;
@@ -627,6 +761,7 @@ impl RustmiusApp {
                 self.tabs.push(TerminalTab {
                     id,
                     host_id: id,
+                    reconnect_to: None,
                     os: OsKind::Unknown,
                     source: HostSource::Manual,
                     title: t!("mp_shared_terminal").into_owned(),
@@ -639,6 +774,7 @@ impl RustmiusApp {
                     transport: SessionTransport::Ssh(ssh),
                     share_host: None,
                     share_starting: false,
+                    search: None,
                     raw_history: Vec::new(),
                     is_guest: true,
                     guest_room_state: None,
@@ -651,6 +787,7 @@ impl RustmiusApp {
         self.tabs.push(TerminalTab {
             id,
             host_id: id,
+            reconnect_to: None,
             os: OsKind::Unknown,
             source: HostSource::Manual,
             title,
@@ -663,6 +800,7 @@ impl RustmiusApp {
             transport: SessionTransport::Ssh(ssh),
             share_host: None,
             share_starting: false,
+            search: None,
             raw_history: Vec::new(),
             is_guest: true,
             guest_room_state: Some(room_state),
@@ -670,7 +808,130 @@ impl RustmiusApp {
         self.active = ActiveTab::Session(id);
     }
 
+    /// Connects a disconnected tab again, keeping its place and what it shows.
+    fn reconnect_session(&mut self, id: Uuid, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let Some(saved) = tab.reconnect_to.clone() else {
+            return;
+        };
+        // The host may have been edited since, for example to fix its password.
+        let host = match self.vault.hosts.iter().find(|h| h.id == saved.id) {
+            Some(current) => current.clone(),
+            None => saved,
+        };
+        self.pending_host_keys.retain(|p| p.tab_id != id);
+        self.pending_credentials.retain(|c| c.tab_id != id);
+        let (cols, rows) = tab.terminal.size();
+        let ssh = spawn_ssh_session(
+            self.rt.handle(),
+            resolve_target(&self.vault, &self.ghost_hosts, &host),
+            cols as u32,
+            rows as u32,
+            self.vault.known_hosts.clone(),
+            repaint(ctx),
+        );
+        if let SessionTransport::Ssh(old) =
+            std::mem::replace(&mut tab.transport, SessionTransport::Ssh(ssh))
+        {
+            old.abort();
+        }
+        tab.terminal.leave_program_modes();
+        tab.hostname = host.hostname.clone();
+        tab.port = host.port;
+        tab.logs.push(format!(
+            "Connecting to {}@{}:{}...",
+            host.username, host.hostname, host.port
+        ));
+        tab.reconnect_to = Some(host);
+        tab.state = TabConnectionState::Connecting;
+    }
+
+    fn handle_shortcut(&mut self, shortcut: Shortcut, ctx: &egui::Context) {
+        match shortcut {
+            Shortcut::FindHost => {
+                self.active = ActiveTab::Vaults;
+                self.nav = NavSection::Hosts;
+                focus_host_search(ctx);
+            }
+            Shortcut::CloseTab => {
+                if self.settings_modal.open {
+                    self.settings_modal.open = false;
+                } else if let ActiveTab::Session(id) = self.active {
+                    self.close_session(id);
+                }
+            }
+            Shortcut::FindText => {
+                if let ActiveTab::Session(id) = self.active
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                    && tab.state.shows_terminal()
+                {
+                    tab.search = Some(TerminalSearch::default());
+                }
+            }
+            Shortcut::Split => {
+                let split = self.split_shown().is_some();
+                let with = if split {
+                    SplitWith::Nothing
+                } else {
+                    SplitWith::New
+                };
+                self.split_screen(with, ctx);
+            }
+            Shortcut::SelectTab(position) => {
+                let tab = match position {
+                    0 => Some(ActiveTab::Vaults),
+                    1 => Some(ActiveTab::Sftp),
+                    n => self.tabs.get(n - 2).map(|t| ActiveTab::Session(t.id)),
+                };
+                if let Some(tab) = tab {
+                    self.active = tab;
+                }
+            }
+        }
+    }
+
+    /// The two sessions on screen, if it is split now.
+    fn split_shown(&self) -> Option<[Uuid; 2]> {
+        let ActiveTab::Session(id) = self.active else {
+            return None;
+        };
+        self.split.filter(|pair| pair.contains(&id))
+    }
+
+    fn split_screen(&mut self, with: SplitWith, ctx: &egui::Context) {
+        let ActiveTab::Session(id) = self.active else {
+            return;
+        };
+        let other = match with {
+            SplitWith::Nothing => {
+                self.split = None;
+                return;
+            }
+            SplitWith::Session(other) => other,
+            SplitWith::New => {
+                let tab = self.tabs.iter().find(|t| t.id == id);
+                let Some(saved) = tab.and_then(|t| t.reconnect_to.clone()) else {
+                    return;
+                };
+                let current = self.vault.hosts.iter().find(|h| h.id == saved.id);
+                self.connect_host(current.cloned().unwrap_or(saved), ctx);
+                match self.active {
+                    ActiveTab::Session(new) => new,
+                    _ => return,
+                }
+            }
+        };
+        self.split = (other != id).then_some([id, other]);
+        self.active = ActiveTab::Session(other);
+    }
+
     fn close_session(&mut self, id: Uuid) {
+        let beside = self.split.filter(|pair| pair.contains(&id));
+        if beside.is_some() {
+            self.split = None;
+        }
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             let removed = self.tabs.remove(pos);
             self.pending_host_keys.retain(|p| p.tab_id != id);
@@ -692,10 +953,10 @@ impl RustmiusApp {
                 }
             }
             if self.active == ActiveTab::Session(id) {
-                self.active = self
-                    .tabs
-                    .last()
-                    .map(|t| ActiveTab::Session(t.id))
+                let beside = beside.and_then(|pair| pair.into_iter().find(|b| *b != id));
+                self.active = beside
+                    .or(self.tabs.last().map(|t| t.id))
+                    .map(ActiveTab::Session)
                     .unwrap_or(ActiveTab::Vaults);
             }
         }
@@ -957,6 +1218,7 @@ impl RustmiusApp {
     fn handle_host_action(&mut self, action: HostGridAction, ctx: &egui::Context) {
         match action {
             HostGridAction::Connect(host) => self.connect_host(host, ctx),
+            HostGridAction::OpenSftp(host) => self.open_host_in_sftp(host, ctx),
             HostGridAction::QuickConnect(cmd) => {
                 if let Some(host) = parse_quick_connect(&cmd) {
                     self.quick_connect.clear();
@@ -975,18 +1237,23 @@ impl RustmiusApp {
                 self.panel_open = true;
             }
             HostGridAction::EditHost(host) => {
-                self.modal = Some(HostModalState::from_host(&host));
+                self.modal = Some(HostModalState::from_host(&host, &self.vault));
                 self.panel_open = true;
             }
             HostGridAction::DeleteHost(id) => {
                 self.pending_delete_host_id = Some(id);
             }
-            HostGridAction::ReorderHost { host_id, new_index } => {
+            HostGridAction::ReorderHost { host_id, target } => {
                 sort_hosts(&mut self.vault.hosts, self.sort_mode);
-                if let Some(old_index) = self.vault.hosts.iter().position(|h| h.id == host_id) {
-                    let host = self.vault.hosts.remove(old_index);
-                    let target = new_index.min(self.vault.hosts.len());
-                    self.vault.hosts.insert(target, host);
+                let position = |id| self.vault.hosts.iter().position(|h| h.id == id);
+                if let (Some(old), Some(new)) = (position(host_id), position(target)) {
+                    let group_id = self.vault.hosts[new].group_id;
+                    let mut host = self.vault.hosts.remove(old);
+                    if host.group_id != group_id {
+                        host.group_id = group_id;
+                        host.updated_at = Utc::now();
+                    }
+                    self.vault.hosts.insert(new, host);
                     self.sort_mode = HostSortMode::Custom;
                     self.app_settings.host_sort_mode = HostSortMode::Custom;
                     self.persist_app_settings();
@@ -999,6 +1266,7 @@ impl RustmiusApp {
                     self.ghost_hosts = find_unimported_ssh_hosts(&self.vault);
                 }
             }
+            HostGridAction::ImportCsv => self.csv_import = Some(CsvImportDialog::default()),
             HostGridAction::ImportGhost(host) => {
                 self.vault.hosts.push(host);
                 self.persist_vault(Some(ctx));
@@ -1017,7 +1285,7 @@ impl RustmiusApp {
 
 /// Edge-resize support for the frameless window.
 fn handle_window_resize(ctx: &egui::Context) {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+    if theme::NATIVE_CONTROLS || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
         return;
     }
     let rect = ctx.content_rect();
@@ -1066,25 +1334,27 @@ fn placeholder(ui: &mut egui::Ui, text: &str) {
         Align2::CENTER_CENTER,
         text,
         theme::medium(14.0),
-        theme::TEXT_MUTED,
+        theme::text_muted(),
     );
 }
 
 impl eframe::App for RustmiusApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::BG_BASE.to_normalized_gamma_f32()
+        theme::bg_base().to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        theme::sync_app_theme(ctx, self.app_settings.theme);
         self.drain_ssh_events(ctx);
         self.drain_share_start_events(ctx);
         self.drain_sftp_events(ctx);
+        self.drain_forward_events();
         self.drain_sync_events(ctx);
         while let Ok(uri) = self.ipc_rx.try_recv() {
             self.pending_ipc_uris.push_back(uri);
         }
-        if !self.sync_locked {
+        if !self.is_locked() {
             while let Some(uri) = self.pending_ipc_uris.pop_front() {
                 if let Some(ticket) = crate::core::multiplayer::parse_join_uri(&uri) {
                     if self.app_settings.multiplayer_nickname.is_some() {
@@ -1195,44 +1465,26 @@ impl eframe::App for RustmiusApp {
                 });
             }
         }
-        let sessions: Vec<(Uuid, OsKind, bool, String, bool, usize, bool)> = self
-            .tabs
-            .iter()
-            .map(|t| {
-                let is_sharing = t.share_host.is_some();
-                let peer_count = t.share_host.as_ref().map(|h| h.peers().len()).unwrap_or(0);
-                (
-                    t.id,
-                    t.os,
-                    t.is_serial(),
-                    t.title.clone(),
-                    is_sharing,
-                    peer_count,
-                    t.state.is_connected(),
-                )
-            })
-            .collect();
+        let split = self.split_shown();
         let mut tb_action = TitlebarAction::None;
         egui::Panel::top("titlebar")
             .exact_size(theme::TITLEBAR_H)
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                let views: Vec<SessionTabView> = sessions
+                let views: Vec<SessionTabView> = self
+                    .tabs
                     .iter()
-                    .map(
-                        |(id, os, is_serial, t, is_sharing, peer_count, is_connected)| {
-                            SessionTabView {
-                                id: *id,
-                                os: *os,
-                                is_serial: *is_serial,
-                                title: t,
-                                is_sharing: *is_sharing,
-                                peer_count: *peer_count,
-                                is_connected: *is_connected,
-                            }
-                        },
-                    )
+                    .map(|t| SessionTabView {
+                        id: t.id,
+                        os: t.os,
+                        is_serial: t.is_serial(),
+                        title: &t.title,
+                        is_sharing: t.share_host.is_some(),
+                        peer_count: t.share_host.as_ref().map_or(0, |h| h.peers().len()),
+                        is_connected: t.state.is_connected(),
+                        can_repeat: t.reconnect_to.is_some(),
+                    })
                     .collect();
                 let gist_sync = if self.sync_in_progress > 0 {
                     GistSyncState::Syncing
@@ -1248,23 +1500,33 @@ impl eframe::App for RustmiusApp {
                     &mut self.titlebar_menu_open,
                     self.app_settings.language,
                     gist_sync,
+                    split.is_some(),
                 );
             });
 
-        if self.sync_locked {
+        if self.is_locked() {
             self.titlebar_menu_open = false;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    self.render_unlock_screen(ui, ctx);
+                    if matches!(self.vault_gate, VaultGate::Open) {
+                        self.render_unlock_screen(ui, ctx);
+                    } else {
+                        self.render_vault_gate(ui, ctx);
+                    }
                 });
             handle_window_resize(ctx);
             return;
+        }
+        if let Some(shortcut) = ctx.input_mut(shortcuts::take_shortcut) {
+            self.handle_shortcut(shortcut, ctx);
         }
         match tb_action {
             TitlebarAction::Select(ActiveTab::Settings) => self.settings_modal.open = true,
             TitlebarAction::Select(tab) => self.active = tab,
             TitlebarAction::CloseSession(id) => self.close_session(id),
+            TitlebarAction::FindText => self.handle_shortcut(Shortcut::FindText, ctx),
+            TitlebarAction::Split(with) => self.split_screen(with, ctx),
             TitlebarAction::CopyShareLink(id) => {
                 if self
                     .tabs
@@ -1373,7 +1635,7 @@ impl eframe::App for RustmiusApp {
             |ui| {
                 if let Some(m) = &mut self.modal {
                     panel_action =
-                        render_host_panel(ui, m, &self.vault.keys, self.app_settings.language);
+                        render_host_panel(ui, m, &mut self.vault, self.app_settings.language);
                 }
             },
         );
@@ -1440,13 +1702,67 @@ impl eframe::App for RustmiusApp {
         let mut host_action = HostGridAction::None;
         let mut sftp_action = SftpViewAction::None;
         let mut close_tab_id: Option<Uuid> = None;
+        let mut reconnect_tab_id: Option<Uuid> = None;
+        let mut open_sftp_host: Option<Host> = None;
+        let mut open_snippets_nav = false;
+        let mut insert_snippet: Option<(Uuid, Uuid)> = None;
+        let mut toggle_split_from_bar = false;
+        let split = self.split_shown();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.active {
                 ActiveTab::Session(id) => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    let area = ui.max_rect();
+                    let panes = match split {
+                        None => vec![(id, area)],
+                        Some([left, right]) => {
+                            let middle = area.center().x;
+                            let gap = 1.0;
+                            ui.painter()
+                                .vline(middle, area.y_range(), (2.0, theme::DARK_SURFACE));
+                            vec![
+                                (left, area.with_max_x(middle - gap)),
+                                (right, area.with_min_x(middle + gap)),
+                            ]
+                        }
+                    };
+                    for (pane, area) in panes {
+                        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == pane) else {
+                            continue;
+                        };
+                        let pane_ui = egui::UiBuilder::new().max_rect(area).id_salt(pane);
+                        let ui = &mut ui.new_child(pane_ui);
+                        let pressed = ui.input(|i| {
+                            i.pointer.any_pressed()
+                                && i.pointer.interact_pos().is_some_and(|p| area.contains(p))
+                        });
+                        if pressed {
+                            self.active = ActiveTab::Session(pane);
+                        }
                         if tab.state.shows_terminal() {
-                            ui.push_id(tab.id, |ui| {
+                            if tab.state == TabConnectionState::Disconnected
+                                && tab.reconnect_to.is_some()
+                            {
+                                match render_disconnected_bar(ui, tab.id, &tab.hostname) {
+                                    DisconnectedAction::Reconnect => {
+                                        reconnect_tab_id = Some(tab.id);
+                                    }
+                                    DisconnectedAction::Close => close_tab_id = Some(tab.id),
+                                    DisconnectedAction::None => {}
+                                }
+                            }
+                            let full_area = ui.available_rect_before_wrap();
+                            let bar_rect = egui::Rect::from_min_max(
+                                egui::pos2(full_area.left(), (full_area.bottom() - TERM_BAR_H).max(full_area.top())),
+                                full_area.max,
+                            );
+                            let term_rect = egui::Rect::from_min_max(
+                                full_area.min,
+                                egui::pos2(full_area.right(), bar_rect.top()),
+                            );
+                            let term_theme = term_theme::by_id(&self.app_settings.terminal_theme);
+                            let mut term_ui = ui.new_child(egui::UiBuilder::new().max_rect(term_rect));
+                            term_ui.push_id(tab.id, |ui| {
                                 let cmd_tx = match &tab.transport {
                                     SessionTransport::Ssh(ssh) => &ssh.cmd_tx,
                                     SessionTransport::Serial { cmd_tx, .. } => cmd_tx,
@@ -1467,17 +1783,88 @@ impl eframe::App for RustmiusApp {
                                     ui,
                                     &mut tab.terminal,
                                     cmd_tx,
+                                    term_theme,
                                     self.app_settings.text_size,
                                     self.app_settings.copy_on_select,
                                     self.app_settings.bright_bold,
                                     self.app_settings.language,
                                     guest_read_only,
                                     tab.is_guest,
+                                    // The search box or snippets popover, when open, keeps the keys.
+                                    tab.id == id
+                                        && tab.search.is_none()
+                                        && self.term_snippets_open != Some(tab.id),
                                 ) && let Some(host) = &tab.share_host
                                 {
                                     host.broadcast_resize(cols as u32, rows as u32);
                                 }
                             });
+                            render_search(ui, tab.id, term_rect, &mut tab.terminal, &mut tab.search);
+                            match render_terminal_bar(
+                                ui,
+                                tab.id,
+                                bar_rect,
+                                term_theme,
+                                &tab.title,
+                                &tab.hostname,
+                                tab.port,
+                                tab.state.is_connected(),
+                                tab.reconnect_to.is_some(),
+                                tab.reconnect_to.is_some() || split.is_some(),
+                                split.is_some(),
+                                pane == id,
+                            ) {
+                                TermBarAction::OpenSftp => {
+                                    open_sftp_host = tab.reconnect_to.clone();
+                                }
+                                TermBarAction::OpenSnippets => {
+                                    self.active = ActiveTab::Session(tab.id);
+                                    if self.term_snippets_open == Some(tab.id) {
+                                        self.term_snippets_open = None;
+                                    } else {
+                                        self.term_snippets_open = Some(tab.id);
+                                        self.term_snippets_query.clear();
+                                    }
+                                }
+                                TermBarAction::ToggleFind => {
+                                    self.active = ActiveTab::Session(tab.id);
+                                    if tab.search.is_some() {
+                                        tab.search = None;
+                                    } else {
+                                        tab.search = Some(TerminalSearch::default());
+                                    }
+                                }
+                                TermBarAction::ToggleSplit => {
+                                    self.active = ActiveTab::Session(tab.id);
+                                    toggle_split_from_bar = true;
+                                }
+                                TermBarAction::Reconnect => {
+                                    reconnect_tab_id = Some(tab.id);
+                                }
+                                TermBarAction::None => {}
+                            }
+                            if self.term_snippets_open == Some(tab.id) {
+                                match render_terminal_snippets_popover(
+                                    ctx,
+                                    tab.id,
+                                    term_rect,
+                                    &self.vault.snippets,
+                                    &mut self.term_snippets_query,
+                                ) {
+                                    TermSnippetsAction::Insert(snip_id) => {
+                                        insert_snippet = Some((snip_id, tab.id));
+                                        self.term_snippets_open = None;
+                                    }
+                                    TermSnippetsAction::Manage => {
+                                        self.term_snippets_open = None;
+                                        open_snippets_nav = true;
+                                    }
+                                    TermSnippetsAction::Close => {
+                                        self.term_snippets_open = None;
+                                    }
+                                    TermSnippetsAction::None => {}
+                                }
+                            }
                         } else {
                             match render_connecting_screen(
                                 ui,
@@ -1495,6 +1882,10 @@ impl eframe::App for RustmiusApp {
                                 ConnectingAction::ToggleLogs => tab.show_logs = !tab.show_logs,
                                 ConnectingAction::None => {}
                             }
+                        }
+                        if split.is_some() && pane == id {
+                            let top = area.with_max_y(area.top() + 2.0);
+                            ui.painter().rect_filled(top, 0.0, theme::accent());
                         }
                     }
                 }
@@ -1645,14 +2036,8 @@ impl eframe::App for RustmiusApp {
                             }
                         }
                     }
-                    NavSection::PortForwarding => placeholder(
-                        ui,
-                        &format!("{} — {}", &*t!("nav_port_forwarding"), &*t!("coming_soon")),
-                    ),
-                    NavSection::Snippets => placeholder(
-                        ui,
-                        &format!("{} — {}", &*t!("nav_snippets"), &*t!("coming_soon")),
-                    ),
+                    NavSection::PortForwarding => self.render_forwards(ui, ctx),
+                    NavSection::Snippets => self.render_snippets(ui, ctx),
                     NavSection::KnownHosts => {
                         self.render_known_hosts_view(ui, ctx);
                     }
@@ -1664,6 +2049,27 @@ impl eframe::App for RustmiusApp {
             });
         self.handle_host_action(host_action, ctx);
         self.handle_sftp_action(sftp_action, ctx);
+        if let Some(host) = open_sftp_host {
+            self.open_host_in_sftp(host, ctx);
+        }
+        if let Some((snip_id, tab_id)) = insert_snippet {
+            self.send_snippet(snip_id, tab_id, false);
+        }
+        if open_snippets_nav {
+            self.active = ActiveTab::Vaults;
+            self.nav = NavSection::Snippets;
+        }
+        if toggle_split_from_bar {
+            let with = if self.split_shown().is_some() {
+                SplitWith::Nothing
+            } else {
+                SplitWith::New
+            };
+            self.split_screen(with, ctx);
+        }
+        if let Some(id) = reconnect_tab_id {
+            self.reconnect_session(id, ctx);
+        }
         if let Some(cid) = close_tab_id {
             self.close_session(cid);
         }
@@ -1683,6 +2089,7 @@ impl eframe::App for RustmiusApp {
         self.render_credential_modal(ctx);
         self.render_nickname_modal(ctx);
         self.render_delete_host_modal(ctx);
+        self.render_csv_import_modal(ctx);
         while let Ok(req) = self.join_req_rx.try_recv() {
             self.pending_join_requests.push_back(req);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1709,10 +2116,9 @@ mod tests {
     use super::quick_connect::parse_quick_connect;
     use super::{TabConnectionState, resolve_startup_paths};
     use crate::core::ssh::{HostKeyDecision, HostKeyPrompt};
+    use crate::storage::AuthMethod;
     use crate::storage::gist_sync::{SyncConfig, load_sync_config, save_sync_config};
     use crate::storage::known_hosts::HostKeyCheckResult;
-    use crate::storage::store::save_plain_vault;
-    use crate::storage::{AuthMethod, Vault};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
@@ -1769,16 +2175,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn save_plain_vault_returns_err_when_target_is_a_directory() {
-        let dir = std::env::temp_dir().join(format!("rustmius_test_werr_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // Passing a directory as target path causes rename/write to fail cleanly.
-        assert!(save_plain_vault(&dir, &Vault::new()).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[tokio::test]
     async fn save_sync_config_runs_cleanly_on_blocking_pool() {
         let dir =
@@ -1828,6 +2224,10 @@ mod tests {
         assert_eq!(host.hostname, "10.0.0.5");
         assert_eq!(host.username, "deploy");
         assert_eq!(host.port, 2222);
+        assert_eq!(
+            host.jump,
+            crate::storage::jump::from_config_value("bastion.example.com")
+        );
         assert_eq!(
             host.auth,
             AuthMethod::PrivateKey {

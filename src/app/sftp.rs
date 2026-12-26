@@ -5,6 +5,7 @@ use crate::core::sftp::{
     local_create_dir, local_delete, local_rename, spawn_sftp_session,
 };
 use crate::core::ssh::SshEvent;
+use crate::storage::jump::resolve_target;
 use crate::storage::{Host, HostSource, OsKind};
 use crate::ui::views::sftp::{
     PaneSide, PaneStatus, PanelState, ReuploadChoice, SftpDialog, SftpUiState, SftpViewAction,
@@ -148,24 +149,38 @@ impl RustmiusApp {
         }
     }
 
+    pub(super) fn open_host_in_sftp(&mut self, host: Host, ctx: &egui::Context) {
+        self.active = super::ActiveTab::Sftp;
+        if self.sftp.left.status == PaneStatus::NoHost {
+            self.sftp.left.open_local();
+        }
+        let already_connected = self
+            .sftp
+            .right
+            .host
+            .as_ref()
+            .is_some_and(|h| h.id == host.id)
+            && matches!(
+                self.sftp.right.status,
+                PaneStatus::Connected | PaneStatus::Connecting
+            );
+        if !already_connected {
+            self.connect_sftp_host(PaneSide::Right, host, ctx);
+        }
+    }
+
     fn connect_sftp_host(&mut self, side: PaneSide, host: Host, ctx: &egui::Context) {
         self.close_sftp_pane(side);
         let initial_log = format!(
             "Connecting SFTP to {}@{}:{}...",
             host.username, host.hostname, host.port
         );
-        let keychain_key = match &host.auth {
-            crate::storage::AuthMethod::Keychain { key_id } => {
-                self.vault.keys.iter().find(|k| k.id == *key_id).cloned()
-            }
-            _ => None,
-        };
+        let target = resolve_target(&self.vault, &self.ghost_hosts, &host);
         let handle = spawn_sftp_session(
             self.rt.handle(),
-            host.clone(),
+            target,
             self.vault.known_hosts.clone(),
-            keychain_key,
-            ctx.clone(),
+            super::repaint(ctx),
         );
         let pane = self.sftp.pane_mut(side);
         pane.os = host.os;
@@ -521,6 +536,18 @@ impl RustmiusApp {
                     let tx = handle.cmd_tx.clone();
                     self.sftp.pane_mut(side).panel.loading = true;
                     let _ = tx.send(SftpCommand::ListDir(p));
+                }
+            }
+            SftpViewAction::OpenTerminal(side) => {
+                if let Some(host) = self.sftp.pane(side).host.clone() {
+                    if let Some(existing) = self.tabs.iter().find(|t| {
+                        t.state.is_connected()
+                            && t.reconnect_to.as_ref().is_some_and(|h| h.id == host.id)
+                    }) {
+                        self.active = super::ActiveTab::Session(existing.id);
+                    } else {
+                        self.connect_host(host, ctx);
+                    }
                 }
             }
             SftpViewAction::SelectLocal(side) => {

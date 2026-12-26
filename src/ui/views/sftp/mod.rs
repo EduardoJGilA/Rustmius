@@ -37,7 +37,7 @@ pub fn render_sftp_view(
     let mut out = SftpViewAction::None;
     let total = ui.available_rect_before_wrap();
 
-    ui.painter().rect_filled(total, 0.0, theme::light(48));
+    ui.painter().rect_filled(total, 0.0, theme::bg_base());
 
     let bar_h = if ui_state.transfers.is_empty() {
         0.0
@@ -60,6 +60,7 @@ pub fn render_sftp_view(
         PaneSide::Left,
         left_panel,
         left_info,
+        right_info.status.is_browsable(),
         hosts,
         ui_state,
         lang,
@@ -73,7 +74,7 @@ pub fn render_sftp_view(
             pos2(divider_x, total.top()),
             pos2(divider_x, total.bottom()),
         ],
-        Stroke::new(1.0, theme::SEPARATOR),
+        Stroke::new(1.0, theme::separator()),
     );
 
     let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
@@ -83,6 +84,7 @@ pub fn render_sftp_view(
         PaneSide::Right,
         right_panel,
         right_info,
+        left_info.status.is_browsable(),
         hosts,
         ui_state,
         lang,
@@ -136,10 +138,10 @@ pub fn render_sftp_view(
     if let Some(t) = ui_state.transfers.last().cloned() {
         let bar_rect = Rect::from_min_max(pos2(total.left(), total.bottom() - 36.0), total.max);
         let p = ui.painter();
-        p.rect_filled(bar_rect, 0.0, theme::light(80));
+        p.rect_filled(bar_rect, 0.0, theme::sidebar_bg());
         p.line_segment(
             [bar_rect.left_top(), bar_rect.right_top()],
-            Stroke::new(1.0, theme::SEPARATOR),
+            Stroke::new(1.0, theme::separator()),
         );
         let frac = if t.total > 0 {
             (t.transferred as f32 / t.total as f32).clamp(0.0, 1.0)
@@ -165,12 +167,12 @@ pub fn render_sftp_view(
             ),
             vec2(prog_w, 8.0),
         );
-        let stats_galley = p.layout_no_wrap(stats, theme::regular(12.0), theme::TEXT_MUTED);
+        let stats_galley = p.layout_no_wrap(stats, theme::regular(12.0), theme::text_muted());
         let stats_x = prog_rect.left() - stats_galley.size().x - 12.0;
         p.galley(
             pos2(stats_x, bar_rect.center().y - stats_galley.size().y * 0.5),
             stats_galley,
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
 
         let name_clip = Rect::from_min_max(
@@ -185,7 +187,7 @@ pub fn render_sftp_view(
             Align2::LEFT_CENTER,
             format!("{arrow} {}", t.file_name),
             theme::medium(12.5),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
 
         let c_resp = ui
@@ -205,9 +207,9 @@ pub fn render_sftp_view(
             regular::X,
             13.0,
             if c_resp.hovered() {
-                theme::DANGER
+                theme::danger()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
             IconStyle::Regular,
         );
@@ -230,11 +232,13 @@ pub fn render_sftp_view(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pane(
     ui: &mut Ui,
     side: PaneSide,
     panel: &mut PanelState,
     info: &PaneViewInfo<'_>,
+    other_browsable: bool,
     hosts: &[Host],
     ui_state: &mut SftpUiState,
     lang: Language,
@@ -278,10 +282,16 @@ fn render_pane(
                 PanelBadge::Local,
                 panel,
                 side,
+                other_browsable,
                 ui_state,
                 lang,
             ) {
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
+                PanelAction::Refresh => SftpViewAction::Refresh(side),
+                PanelAction::OpenTerminal => SftpViewAction::OpenTerminal(side),
+                PanelAction::TransferSelected(entries) => {
+                    SftpViewAction::CopyToTarget { from: side, entries }
+                }
                 PanelAction::None => SftpViewAction::None,
             }
         }
@@ -301,10 +311,16 @@ fn render_pane(
                 },
                 panel,
                 side,
+                other_browsable,
                 ui_state,
                 lang,
             ) {
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
+                PanelAction::Refresh => SftpViewAction::Refresh(side),
+                PanelAction::OpenTerminal => SftpViewAction::OpenTerminal(side),
+                PanelAction::TransferSelected(entries) => {
+                    SftpViewAction::CopyToTarget { from: side, entries }
+                }
                 PanelAction::None => SftpViewAction::None,
             }
         }
@@ -346,17 +362,17 @@ fn render_drag_and_drop(
         p.rect_filled(
             drop_area,
             CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(232, 238, 241, if hovered_target { 215 } else { 175 }),
+            theme::bg_base().gamma_multiply(if hovered_target { 0.85 } else { 0.7 }),
         );
         p.rect_stroke(
             drop_area,
             CornerRadius::same(12),
-            Stroke::new(2.0, theme::TEXT_PRIMARY),
+            Stroke::new(2.0, theme::text_primary()),
             egui::StrokeKind::Inside,
         );
         let center = drop_area.center();
         let icon_c = pos2(center.x, center.y - 18.0);
-        let s_icon = Stroke::new(2.0, theme::TEXT_PRIMARY);
+        let s_icon = Stroke::new(2.0, theme::text_primary());
         p.line_segment(
             [
                 pos2(icon_c.x, icon_c.y - 14.0),
@@ -404,7 +420,7 @@ fn render_drag_and_drop(
             Align2::CENTER_CENTER,
             &*t!("sftp_drop_here"),
             theme::semibold(15.0),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
     }
 

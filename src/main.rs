@@ -3,8 +3,9 @@
 mod app;
 mod core;
 mod i18n;
-mod storage;
 mod ui;
+
+use rustmius_core::storage;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -34,7 +35,10 @@ fn main() -> eframe::Result<()> {
         let mut viewport = egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([480.0, 240.0])
-            .with_decorations(false)
+            .with_decorations(cfg!(target_os = "macos"))
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
             .with_title("Rustmius")
             .with_app_id("org.rustmius.Rustmius");
         if let Some(icon) = load_app_icon() {

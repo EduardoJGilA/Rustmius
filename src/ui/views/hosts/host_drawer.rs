@@ -1,7 +1,7 @@
 //! Right-hand side drawer for creating/editing an SSH host.
 
 use crate::i18n::Language;
-use crate::storage::{AuthMethod, Host, HostSource, OsKind};
+use crate::storage::{AuthMethod, Host, HostSource, JumpHost, OsKind, Vault};
 use crate::ui::components::badge::paint_icon_tile;
 use crate::ui::components::button::{ButtonVariant, button_enabled};
 use crate::ui::components::card::section_card;
@@ -28,6 +28,8 @@ pub struct HostModalState {
     pub source: HostSource,
     pub ssh_config_alias: Option<String>,
     pub os: OsKind,
+    pub jump: Option<JumpHost>,
+    pub group: String,
 }
 
 impl HostModalState {
@@ -46,10 +48,12 @@ impl HostModalState {
             source: HostSource::Manual,
             ssh_config_alias: None,
             os: OsKind::Unknown,
+            jump: None,
+            group: String::new(),
         }
     }
 
-    pub fn from_host(host: &Host) -> Self {
+    pub fn from_host(host: &Host, vault: &Vault) -> Self {
         let (auth_mode, key_path, keychain_key_id) = match &host.auth {
             AuthMethod::Agent => (0, "~/.ssh/id_ed25519".to_string(), None),
             AuthMethod::Password => (1, "~/.ssh/id_ed25519".to_string(), None),
@@ -70,6 +74,8 @@ impl HostModalState {
             source: host.source.clone(),
             ssh_config_alias: host.ssh_config_alias.clone(),
             os: host.os,
+            jump: host.jump.clone(),
+            group: vault.group_name(host.group_id).unwrap_or_default().into(),
         }
     }
 
@@ -77,7 +83,8 @@ impl HostModalState {
         self.port.trim().parse::<u16>().ok().filter(|&p| p >= 1)
     }
 
-    pub fn to_host(&self) -> Host {
+    /// Creates the group in `vault` if it has a new name.
+    pub fn to_host(&self, vault: &mut Vault) -> Host {
         let auth = match self.auth_mode {
             1 => AuthMethod::Password,
             2 => {
@@ -107,10 +114,11 @@ impl HostModalState {
             } else {
                 Some(self.password.clone())
             },
-            group_id: None,
+            group_id: vault.group_named(&self.group),
             source: self.source.clone(),
             ssh_config_alias: self.ssh_config_alias.clone(),
             os: self.os,
+            jump: self.jump.clone(),
             updated_at: Utc::now(),
         }
     }
@@ -126,10 +134,13 @@ pub enum HostModalAction {
 pub fn render_host_panel(
     ui: &mut Ui,
     state: &mut HostModalState,
-    keychain_keys: &[crate::storage::keychain::SshKeyEntry],
+    vault: &mut Vault,
     _lang: Language,
 ) -> HostModalAction {
     let mut action = HostModalAction::None;
+    let keychain_keys = &vault.keys;
+    let hosts = &vault.hosts;
+    let mut submitted: Option<bool> = None;
     let title = if state.editing_id.is_some() {
         t!("panel_edit_host")
     } else {
@@ -168,11 +179,56 @@ pub fn render_host_panel(
 
                 ui.add_space(10.0);
 
-                // Card 2: General (Label only)
+                // Card 2: General (label and group)
                 section_card(ui, Some(&*t!("panel_general")), |ui| {
                     TextField::new("panel_label", &mut state.label)
                         .hint(&t!("panel_label_hint"))
                         .show(ui);
+                    ui.add_space(8.0);
+                    TextField::new("panel_group", &mut state.group)
+                        .hint(&t!("panel_group_hint"))
+                        .leading_icon(regular::FOLDER)
+                        .show(ui);
+                    let typed = state.group.trim().to_lowercase();
+                    let mut names = vault.group_names();
+                    names.retain(|n| n.to_lowercase() != typed);
+                    if !names.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for name in names {
+                                if ui.small_button(&name).clicked() {
+                                    state.group = name;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                section_card(ui, Some(&*t!("panel_jump")), |ui| {
+                    let selected = match &state.jump {
+                        None => t!("panel_jump_none").to_string(),
+                        Some(JumpHost::Spec { spec }) => spec.clone(),
+                        Some(JumpHost::Saved { host_id }) => hosts
+                            .iter()
+                            .find(|h| h.id == *host_id)
+                            .map(|h| h.label.clone())
+                            .unwrap_or_else(|| t!("panel_jump_missing").to_string()),
+                    };
+                    egui::ComboBox::from_id_salt("host_jump_select")
+                        .width(ui.available_width())
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.jump, None, &*t!("panel_jump_none"));
+                            for host in hosts.iter().filter(|h| Some(h.id) != state.editing_id) {
+                                ui.selectable_value(
+                                    &mut state.jump,
+                                    Some(JumpHost::Saved { host_id: host.id }),
+                                    &host.label,
+                                );
+                            }
+                        });
                 });
 
                 ui.add_space(10.0);
@@ -184,7 +240,7 @@ pub fn render_host_panel(
                         ui.label(
                             RichText::new(&*t!("panel_ssh_on"))
                                 .font(theme::semibold(13.0))
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                         TextField::new("panel_port", &mut state.port)
                             .width(64.0)
@@ -196,7 +252,7 @@ pub fn render_host_panel(
                             ui.label(
                                 RichText::new(&*t!("panel_port"))
                                     .font(theme::regular(13.0))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                     });
@@ -205,7 +261,7 @@ pub fn render_host_panel(
                         ui.label(
                             RichText::new(&*t!("panel_port_invalid"))
                                 .font(theme::regular(11.5))
-                                .color(theme::DANGER),
+                                .color(theme::danger()),
                         );
                     }
 
@@ -213,7 +269,7 @@ pub fn render_host_panel(
                     ui.label(
                         RichText::new(&*t!("panel_credentials"))
                             .font(theme::semibold(13.0))
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.add_space(8.0);
 
@@ -283,7 +339,7 @@ pub fn render_host_panel(
             )
             .clicked()
             {
-                action = HostModalAction::Save(state.to_host());
+                submitted = Some(false);
             }
             if button_enabled(
                 ui,
@@ -294,14 +350,37 @@ pub fn render_host_panel(
             )
             .clicked()
             {
-                action = HostModalAction::SaveAndConnect(state.to_host());
+                submitted = Some(true);
             }
         });
     });
+
+    if let Some(connect) = submitted {
+        let host = state.to_host(vault);
+        action = if connect {
+            HostModalAction::SaveAndConnect(host)
+        } else {
+            HostModalAction::Save(host)
+        };
+    }
 
     if closed {
         HostModalAction::Cancel
     } else {
         action
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_host_keeps_its_group() {
+        let mut host = Host::new("web", "a.example", "me");
+        let mut vault = Vault::new();
+        host.group_id = vault.group_named("Prod");
+        let state = HostModalState::from_host(&host, &vault);
+        assert_eq!(state.to_host(&mut vault).group_id, host.group_id);
     }
 }

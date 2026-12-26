@@ -2,16 +2,56 @@
 
 use crate::i18n::Language;
 use crate::storage::{HostSource, OsKind};
+use crate::ui::components::button::{ButtonVariant, button};
 use crate::ui::media::icons::{self, IconStyle, fill};
 use crate::ui::media::os_icons::paint_os_tile;
 use crate::ui::theme;
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rust_i18n::t;
+use uuid::Uuid;
 
 pub enum ConnectingAction {
     None,
     Close,
     ToggleLogs,
+}
+
+pub enum DisconnectedAction {
+    None,
+    Reconnect,
+    Close,
+}
+
+/// Bar under the terminal of a session that ended, with the ways out of it.
+pub fn render_disconnected_bar(ui: &mut Ui, id: Uuid, hostname: &str) -> DisconnectedAction {
+    let mut action = DisconnectedAction::None;
+    egui::Panel::bottom(egui::Id::unique(("disconnected_bar", id)))
+        .exact_size(52.0)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::DARK_SURFACE)
+                .inner_margin(egui::Margin::symmetric(16, 10)),
+        )
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let size = vec2(0.0, 32.0);
+                if button(ui, &t!("reconnect"), ButtonVariant::Primary, size).clicked() {
+                    action = DisconnectedAction::Reconnect;
+                }
+                if button(ui, &t!("close"), ButtonVariant::DarkSecondary, size).clicked() {
+                    action = DisconnectedAction::Close;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = format!("{} · {hostname}", &*t!("term_session_closed"));
+                    let text = egui::RichText::new(text)
+                        .font(theme::medium(13.0))
+                        .color(theme::TOPBAR_TEXT);
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+        });
+    action
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -46,7 +86,7 @@ pub fn render_connecting_screen(
         Align2::LEFT_CENTER,
         label,
         theme::semibold(15.0),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     let subtitle = if is_guest {
         t!("mp_shared_terminal").into_owned()
@@ -58,7 +98,7 @@ pub fn render_connecting_screen(
         Align2::LEFT_CENTER,
         subtitle,
         theme::regular(12.5),
-        theme::TEXT_MUTED,
+        theme::text_muted(),
     );
 
     let logs_label = if show_logs {
@@ -69,7 +109,7 @@ pub fn render_connecting_screen(
     let logs_galley = painter.layout_no_wrap(
         logs_label.to_string(),
         theme::semibold(13.0),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     let logs_btn_w = (logs_galley.size().x + 28.0).max(102.0);
     let logs_btn = Rect::from_min_size(
@@ -98,7 +138,7 @@ pub fn render_connecting_screen(
         Align2::CENTER_CENTER,
         &*logs_label,
         theme::semibold(13.0),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     if lresp.clicked() {
         action = ConnectingAction::ToggleLogs;
@@ -130,7 +170,7 @@ pub fn render_connecting_screen(
     }
     painter.add(egui::Shape::line(
         arc_pts,
-        Stroke::new(3.0_f32, theme::ACCENT_BLUE),
+        Stroke::new(3.0_f32, theme::accent()),
     ));
     ui.ctx().request_repaint();
 
@@ -170,7 +210,7 @@ pub fn render_connecting_screen(
         Align2::CENTER_CENTER,
         &*t!("close"),
         theme::semibold(13.0),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     if cresp.clicked() {
         action = ConnectingAction::Close;

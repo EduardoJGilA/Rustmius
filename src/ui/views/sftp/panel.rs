@@ -1,7 +1,7 @@
 //! Single file-browser panel (header, breadcrumbs, sortable columns, scrollable file list).
 
 use super::state::{
-    FOLDER_BLUE, PaneSide, PanelState, SftpActionsMenu, SftpContextMenu, SftpDragState,
+    FOLDER_BLUE, PaneSide, PanelState, SftpActionsMenu, SftpContextMenu, SftpDialog, SftpDragState,
     SftpUiState, breadcrumb_segments, join_path, parent_path,
 };
 use crate::core::sftp::{FileEntry, SortColumn, entry_kind, format_modified, format_size};
@@ -22,6 +22,9 @@ pub(super) enum PanelBadge<'a> {
 pub(super) enum PanelAction {
     None,
     Navigate(String),
+    Refresh,
+    OpenTerminal,
+    TransferSelected(Vec<FileEntry>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +35,7 @@ pub(super) fn render_file_panel(
     badge: PanelBadge<'_>,
     state: &mut PanelState,
     side: PaneSide,
+    other_browsable: bool,
     ui_state: &mut SftpUiState,
     _lang: Language,
 ) -> PanelAction {
@@ -41,10 +45,10 @@ pub(super) fn render_file_panel(
 
     // 1. Top header bar (48px)
     let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), 48.0));
-    painter.rect_filled(header_rect, 0.0, theme::light(44));
+    painter.rect_filled(header_rect, 0.0, theme::sidebar_bg());
     painter.line_segment(
         [header_rect.left_bottom(), header_rect.right_bottom()],
-        Stroke::new(1.0, theme::SEPARATOR),
+        Stroke::new(1.0, theme::separator()),
     );
 
     let badge_rect = Rect::from_min_size(
@@ -77,10 +81,10 @@ pub(super) fn render_file_panel(
         Align2::LEFT_CENTER,
         header_label,
         theme::semibold(13.5),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
 
-    // Right-side header controls: Filter + Actions ▾
+    // Right-side header controls: [Terminal (remote only)] + Filter + Actions ▾
     let mut right_x = header_rect.right() - 14.0;
     let actions_open = ui_state
         .actions_menu
@@ -90,7 +94,7 @@ pub(super) fn render_file_panel(
     let actions_galley = painter.layout_no_wrap(
         t!("sftp_actions").to_string(),
         theme::medium(12.5),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     let actions_w = actions_galley.size().x + 26.0;
     right_x -= actions_w;
@@ -109,14 +113,14 @@ pub(super) fn render_file_panel(
         Align2::LEFT_CENTER,
         &*t!("sftp_actions"),
         theme::medium(12.5),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     icons::paint_rotated(
         painter,
         pos2(actions_rect.right() - 10.0, actions_rect.center().y),
         bold::CARET_DOWN,
         11.0,
-        theme::TEXT_MUTED,
+        theme::text_muted(),
         IconStyle::Bold,
         if actions_open {
             std::f32::consts::PI
@@ -141,7 +145,7 @@ pub(super) fn render_file_panel(
     let filter_galley = painter.layout_no_wrap(
         t!("sftp_filter").to_string(),
         theme::medium(12.5),
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
     let collapsed_w = filter_galley.size().x + 28.0;
     let expanded_w = 165.0_f32;
@@ -162,7 +166,7 @@ pub(super) fn render_file_panel(
             pos2(filter_rect.left() + 12.0, filter_rect.center().y),
             regular::SEARCH,
             13.0,
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
             IconStyle::Regular,
         );
         let input_rect = Rect::from_min_max(
@@ -198,7 +202,7 @@ pub(super) fn render_file_panel(
             pos2(filter_rect.left() + 12.0, filter_rect.center().y),
             regular::SEARCH,
             13.0,
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
             IconStyle::Regular,
         );
         painter.text(
@@ -206,21 +210,124 @@ pub(super) fn render_file_panel(
             Align2::LEFT_CENTER,
             &*t!("sftp_filter"),
             theme::medium(12.5),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
         if f_resp.clicked() {
             state.filter_open = true;
         }
     }
+
+    if matches!(badge, PanelBadge::Remote { .. }) {
+        right_x -= 34.0;
+        let term_rect = Rect::from_min_size(
+            pos2(right_x, header_rect.center().y - 14.0),
+            vec2(28.0, 28.0),
+        );
+        let t_resp = ui
+            .interact(term_rect, panel_id.with("open_terminal"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(&*t!("sftp_open_terminal"));
+        let bg = if t_resp.hovered() {
+            theme::ACCENT_GREEN
+        } else {
+            theme::ACCENT_GREEN.gamma_multiply(0.18)
+        };
+        ui.painter()
+            .rect_filled(term_rect, CornerRadius::same(6), bg);
+        icons::paint(
+            ui.painter(),
+            term_rect.center(),
+            regular::TERMINAL_WINDOW,
+            14.0,
+            if t_resp.hovered() {
+                Color32::WHITE
+            } else {
+                theme::ACCENT_GREEN
+            },
+            IconStyle::Regular,
+        );
+        if t_resp.clicked() {
+            action = PanelAction::OpenTerminal;
+        }
+    }
     let painter = ui.painter();
 
-    // 2. Back / Forward + Breadcrumb bar (38px)
+    // 2. Back / Forward + Breadcrumb bar + quick tools (38px)
     let nav_rect = Rect::from_min_size(
         pos2(rect.left(), header_rect.bottom()),
         vec2(rect.width(), 38.0),
     );
+    painter.rect_filled(nav_rect, 0.0, theme::bg_base());
     let can_back = !state.history_back.is_empty();
     let can_fwd = !state.history_fwd.is_empty();
+
+    // Quick-action icon buttons pinned to the right of the nav bar
+    let mut tool_right = nav_rect.right() - 10.0;
+    let tool_cy = nav_rect.center().y;
+    let mut quick_tool = |id_tag: &str, glyph: &str, tip: &str, active: bool, enabled: bool| -> bool {
+        tool_right -= 26.0;
+        let btn = Rect::from_center_size(pos2(tool_right + 13.0, tool_cy), vec2(24.0, 24.0));
+        let resp = ui.interact(
+            btn,
+            panel_id.with(id_tag),
+            if enabled { Sense::click() } else { Sense::hover() },
+        );
+        let resp = if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        };
+        let resp = resp.on_hover_text(tip);
+        if enabled && (resp.hovered() || active) {
+            let bg = if active {
+                theme::accent().gamma_multiply(0.2)
+            } else {
+                theme::shade(16)
+            };
+            painter.rect_filled(btn, CornerRadius::same(5), bg);
+        }
+        let color = if !enabled {
+            theme::text_disabled()
+        } else if active || resp.hovered() {
+            theme::accent()
+        } else {
+            theme::text_muted()
+        };
+        icons::paint(painter, btn.center(), glyph, 14.0, color, IconStyle::Regular);
+        tool_right -= 2.0;
+        enabled && resp.clicked()
+    };
+
+    if quick_tool("q_refresh", regular::REFRESH, &t!("sftp_btn_refresh"), false, true) {
+        action = PanelAction::Refresh;
+    }
+    if quick_tool(
+        "q_hidden",
+        if state.show_hidden { regular::EYE } else { regular::EYE_SLASH },
+        &t!("sftp_btn_hidden"),
+        state.show_hidden,
+        true,
+    ) {
+        state.show_hidden = !state.show_hidden;
+    }
+    if quick_tool("q_mkdir", regular::PLUS, &t!("sftp_btn_new_folder"), false, true) {
+        ui_state.dialog = Some(SftpDialog::NewFolder {
+            side,
+            parent_path: state.path.clone(),
+            name: String::new(),
+        });
+    }
+    let selected_for_xfer = state.selected_entries();
+    let can_transfer = other_browsable && !selected_for_xfer.is_empty();
+    if quick_tool(
+        "q_xfer",
+        regular::ARROW_LINE_RIGHT,
+        &t!("sftp_btn_transfer"),
+        can_transfer,
+        can_transfer,
+    ) {
+        action = PanelAction::TransferSelected(selected_for_xfer);
+    }
 
     let back_rect = Rect::from_min_size(
         pos2(nav_rect.left() + 12.0, nav_rect.center().y - 12.0),
@@ -244,9 +351,9 @@ pub(super) fn render_file_panel(
         bold::CARET_DOWN,
         13.0,
         if can_back {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_DISABLED
+            theme::text_disabled()
         },
         IconStyle::Bold,
         std::f32::consts::FRAC_PI_2,
@@ -282,9 +389,9 @@ pub(super) fn render_file_panel(
         bold::CARET_DOWN,
         13.0,
         if can_fwd {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_DISABLED
+            theme::text_disabled()
         },
         IconStyle::Bold,
         -std::f32::consts::FRAC_PI_2,
@@ -301,7 +408,7 @@ pub(super) fn render_file_panel(
     let segments = breadcrumb_segments(&state.path);
     let mut bx = fwd_rect.right() + 10.0;
     let by = nav_rect.center().y;
-    let max_bx = nav_rect.right() - 12.0;
+    let max_bx = (tool_right - 8.0).max(bx);
     for (idx, (label, seg_path)) in segments.iter().enumerate() {
         if bx >= max_bx {
             break;
@@ -312,14 +419,14 @@ pub(super) fn render_file_panel(
                 pos2(bx + 4.0, by),
                 bold::CARET_DOWN,
                 10.0,
-                theme::TEXT_MUTED,
+                theme::text_muted(),
                 IconStyle::Bold,
                 -std::f32::consts::FRAC_PI_2,
             );
             bx += 12.0;
         }
         let text_galley =
-            painter.layout_no_wrap(label.clone(), theme::regular(12.5), theme::TEXT_PRIMARY);
+            painter.layout_no_wrap(label.clone(), theme::regular(12.5), theme::text_primary());
         let seg_w = (18.0 + text_galley.size().x + 8.0).min((max_bx - bx).max(0.0));
         if seg_w < 20.0 {
             break;
@@ -344,7 +451,7 @@ pub(super) fn render_file_panel(
             Align2::LEFT_CENTER,
             label,
             theme::regular(12.5),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
         if seg_resp.clicked() && *seg_path != state.path {
             state.navigate(seg_path.clone());
@@ -361,7 +468,7 @@ pub(super) fn render_file_panel(
     painter.rect_filled(cols_rect, 0.0, theme::shade(10));
     painter.line_segment(
         [cols_rect.left_bottom(), cols_rect.right_bottom()],
-        Stroke::new(1.0, theme::SEPARATOR),
+        Stroke::new(1.0, theme::separator()),
     );
 
     let w = cols_rect.width();
@@ -393,12 +500,15 @@ pub(super) fn render_file_panel(
             painter.rect_filled(cell, 0.0, theme::shade(12));
         }
         let text_x = cell.left() + 14.0;
-        let galley =
-            painter.layout_no_wrap(title.to_string(), theme::medium(12.0), theme::TEXT_PRIMARY);
+        let galley = painter.layout_no_wrap(
+            title.to_string(),
+            theme::medium(12.0),
+            theme::text_primary(),
+        );
         painter.galley(
             pos2(text_x, cell.center().y - galley.size().y * 0.5),
             galley.clone(),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
         if state.sort.0 == col {
             let angle = if state.sort.1 {
@@ -411,7 +521,7 @@ pub(super) fn render_file_panel(
                 pos2(text_x + galley.size().x + 10.0, cell.center().y),
                 bold::CARET_DOWN,
                 10.0,
-                theme::TEXT_MUTED,
+                theme::text_muted(),
                 IconStyle::Bold,
                 angle,
             );
@@ -444,7 +554,7 @@ pub(super) fn render_file_panel(
             Align2::LEFT_CENTER,
             err,
             theme::regular(12.0),
-            theme::DANGER,
+            theme::danger(),
         );
         body_top = err_rect.bottom();
     }
@@ -485,7 +595,7 @@ pub(super) fn render_file_panel(
                     Align2::LEFT_CENTER,
                     "..",
                     theme::regular(13.0),
-                    theme::TEXT_PRIMARY,
+                    theme::text_primary(),
                 );
                 if resp.clicked() {
                     parent_clicked = true;
@@ -506,7 +616,7 @@ pub(super) fn render_file_panel(
                         egui::Label::new(
                             egui::RichText::new(&*t!("sftp_loading"))
                                 .font(theme::regular(13.0))
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         )
                         .selectable(false),
                     );
@@ -522,7 +632,7 @@ pub(super) fn render_file_panel(
                         egui::Label::new(
                             egui::RichText::new(&*t!("sftp_empty_dir"))
                                 .font(theme::regular(13.0))
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         )
                         .selectable(false),
                     );
@@ -552,12 +662,12 @@ pub(super) fn render_file_panel(
                 let primary_col = if is_selected {
                     Color32::WHITE
                 } else {
-                    theme::TEXT_PRIMARY
+                    theme::text_primary()
                 };
                 let muted_col = if is_selected {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 210)
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 };
 
                 let icon_pos = pos2(row_rect.left() + 24.0, row_rect.center().y);

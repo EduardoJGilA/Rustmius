@@ -1,8 +1,14 @@
+pub mod bar;
+pub mod search;
+pub mod snippets_popover;
+
 use crate::core::ssh::SshCommand;
-use crate::core::terminal::{DetectedLink, TerminalState};
+use crate::core::term_theme::TermTheme;
+use crate::core::terminal::paste_bytes;
+use crate::core::terminal::{DetectedLink, TerminalState, encode_mouse_event};
 use crate::i18n::Language;
 use crate::ui::media::icons::{self, IconStyle, regular};
-use crate::ui::theme;
+use crate::ui::theme::{self, hex};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor};
 use egui::{
@@ -37,57 +43,19 @@ struct LinkHoverState {
     copied_at: Option<f64>,
 }
 
-fn ansi_to_color32(color: AnsiColor, is_fg: bool) -> Color32 {
+fn ansi_to_color32(theme: &TermTheme, color: AnsiColor, is_fg: bool) -> Color32 {
     match color {
         AnsiColor::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
-        AnsiColor::Named(named) => match named {
-            NamedColor::Black => Color32::from_rgb(0x14, 0x17, 0x1F),
-            NamedColor::Red => Color32::from_rgb(0xEF, 0x44, 0x44),
-            NamedColor::Green => Color32::from_rgb(0x00, 0xC4, 0x8C),
-            NamedColor::Yellow => Color32::from_rgb(0xF5, 0x9E, 0x0B),
-            NamedColor::Blue => Color32::from_rgb(0x3B, 0x82, 0xF6),
-            NamedColor::Magenta => Color32::from_rgb(0xA8, 0x55, 0xF7),
-            NamedColor::Cyan => Color32::from_rgb(0x06, 0xB6, 0xD4),
-            NamedColor::White => Color32::from_rgb(0xE6, 0xEA, 0xF2),
-            NamedColor::BrightBlack => Color32::from_rgb(0x64, 0x74, 0x8B),
-            NamedColor::BrightRed => Color32::from_rgb(0xF8, 0x71, 0x71),
-            NamedColor::BrightGreen => Color32::from_rgb(0x34, 0xD3, 0x99),
-            NamedColor::BrightYellow => Color32::from_rgb(0xFB, 0xBF, 0x24),
-            NamedColor::BrightBlue => Color32::from_rgb(0x60, 0xA5, 0xFA),
-            NamedColor::BrightMagenta => Color32::from_rgb(0xC0, 0x84, 0xFC),
-            NamedColor::BrightCyan => Color32::from_rgb(0x22, 0xD3, 0xEE),
-            NamedColor::BrightWhite => Color32::WHITE,
-            NamedColor::Foreground => theme::TERM_FG,
-            NamedColor::Background => theme::TERM_BG,
-            _ => {
-                if is_fg {
-                    theme::TERM_FG
-                } else {
-                    theme::TERM_BG
-                }
-            }
+        AnsiColor::Named(NamedColor::Foreground) => hex(theme.foreground),
+        AnsiColor::Named(NamedColor::Background) => hex(theme.background),
+        AnsiColor::Named(named) => match theme.ansi.get(named as usize) {
+            Some(&rgb) => hex(rgb),
+            None if is_fg => hex(theme.foreground),
+            None => hex(theme.background),
         },
         AnsiColor::Indexed(idx) => {
             if idx < 16 {
-                let named = match idx {
-                    0 => NamedColor::Black,
-                    1 => NamedColor::Red,
-                    2 => NamedColor::Green,
-                    3 => NamedColor::Yellow,
-                    4 => NamedColor::Blue,
-                    5 => NamedColor::Magenta,
-                    6 => NamedColor::Cyan,
-                    7 => NamedColor::White,
-                    8 => NamedColor::BrightBlack,
-                    9 => NamedColor::BrightRed,
-                    10 => NamedColor::BrightGreen,
-                    11 => NamedColor::BrightYellow,
-                    12 => NamedColor::BrightBlue,
-                    13 => NamedColor::BrightMagenta,
-                    14 => NamedColor::BrightCyan,
-                    _ => NamedColor::BrightWhite,
-                };
-                ansi_to_color32(AnsiColor::Named(named), is_fg)
+                hex(theme.ansi[usize::from(idx)])
             } else if idx < 232 {
                 let i = idx - 16;
                 let r = (i / 36) * 51;
@@ -157,12 +125,15 @@ pub fn render_terminal(
     ui: &mut Ui,
     terminal: &mut TerminalState,
     cmd_tx: &UnboundedSender<SshCommand>,
+    term_theme: &TermTheme,
     font_size: f32,
     copy_on_select: bool,
     bright_bold: bool,
     lang: Language,
     read_only: bool,
     is_guest: bool,
+    // Whether keys go here: with the screen split, only one of the terminals takes them.
+    active: bool,
 ) -> Option<(usize, usize)> {
     let font_id = FontId::monospace(font_size);
     let (cell_w, cell_h) = ui.fonts_mut(|f| {
@@ -200,7 +171,16 @@ pub fn render_terminal(
         }
         already
     });
-    if !did_focus || response.clicked() {
+    // Coming back to the tab leaves nothing focused, and typing should just work.
+    let nothing_focused = ui.memory(|m| m.focused().is_none());
+    let active_id = response.id.with("terminal_active");
+    let was_active = ui.data_mut(|d| {
+        let was = d.get_temp::<bool>(active_id);
+        d.insert_temp(active_id, active);
+        was
+    });
+    let activated = active && was_active == Some(false);
+    if !did_focus || activated || (active && nothing_focused) || response.clicked() {
         response.request_focus();
         if !did_focus {
             ui.ctx().request_repaint();
@@ -221,7 +201,8 @@ pub fn render_terminal(
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::TERM_BG);
+    let background = hex(term_theme.background);
+    painter.rect_filled(rect, 0.0, background);
 
     let y_shift = if is_guest {
         let (_, visible_rows) = compute_grid_size(avail, cell_w, cell_h);
@@ -288,24 +269,41 @@ pub fn render_terminal(
     let mouse_mode = terminal.is_mouse_mode();
     let sgr_mouse = terminal.is_sgr_mouse();
     let ctrl_link_hovered = ctrl_down && hovered_cell_and_link.is_some();
-    if mouse_mode && !ctrl_link_hovered && !read_only {
-        let report_pos = pointer_pos.or_else(|| response.interact_pointer_pos());
-        if let Some(pos) = report_pos
-            && grid_rect.contains(pos)
+    // Shift selects text even when the remote program (tmux, vim...) captures the mouse.
+    let shift_select = ui.input(|i| i.modifiers.shift);
+    // Button the program knows is held, and the last cell reported to it.
+    let mouse_id = response.id.with("terminal_mouse");
+    let (mut held, mut last_cell): (Option<u8>, Option<(usize, usize)>) =
+        ui.data(|d| d.get_temp(mouse_id)).unwrap_or_default();
+    let reporting = mouse_mode && !read_only;
+    if reporting && (held.is_some() || (!shift_select && !ctrl_link_hovered)) {
+        // A drag may end outside the terminal, where the nearest cell is reported.
+        if let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+            && (held.is_some() || (response.hovered() && grid_rect.contains(pos)))
         {
             let (col, row) = pos_to_cell(pos);
+            let send = |code: u8, pressed: bool| {
+                let seq = encode_mouse_event(code, col, row, pressed, sgr_mouse);
+                let _ = cmd_tx.send(SshCommand::Data(seq));
+            };
+            if last_cell != Some((col, row)) {
+                last_cell = Some((col, row));
+                if let Some(code) = terminal.mouse_motion_code(held) {
+                    send(code, true);
+                }
+            }
             for (btn, code) in [
                 (PointerButton::Primary, 0u8),
                 (PointerButton::Middle, 1u8),
                 (PointerButton::Secondary, 2u8),
             ] {
-                if ui.input(|i| i.pointer.button_pressed(btn)) {
-                    let seq = encode_mouse_event(code, col, row, true, sgr_mouse);
-                    let _ = cmd_tx.send(SshCommand::Data(seq));
+                if held.is_none() && ui.input(|i| i.pointer.button_pressed(btn)) {
+                    send(code, true);
+                    held = Some(code);
                 }
-                if ui.input(|i| i.pointer.button_released(btn)) {
-                    let seq = encode_mouse_event(code, col, row, false, sgr_mouse);
-                    let _ = cmd_tx.send(SshCommand::Data(seq));
+                if held == Some(code) && ui.input(|i| i.pointer.button_released(btn)) {
+                    send(code, false);
+                    held = None;
                 }
             }
         }
@@ -332,7 +330,11 @@ pub fn render_terminal(
             link_state.dwell_since = None;
         }
     } else if response.drag_stopped_by(PointerButton::Primary) {
-        if copy_on_select && let Some(selected) = terminal.selection_text() {
+        // A program that captures the mouse usually redraws, which would remove the selection
+        // before it could be copied.
+        if (copy_on_select || mouse_mode)
+            && let Some(selected) = terminal.selection_text()
+        {
             ui.ctx().copy_text(selected);
         }
     } else if response.clicked_by(PointerButton::Primary) {
@@ -442,6 +444,11 @@ pub fn render_terminal(
         link_state.leave_since = None;
     }
 
+    if !reporting {
+        held = None;
+    }
+    ui.data_mut(|d| d.insert_temp(mouse_id, (held, last_cell)));
+
     // Cell rendering
     let content = terminal.term().renderable_content();
     let display_offset = content.display_offset as i32;
@@ -467,8 +474,8 @@ pub fn render_terminal(
         } else {
             indexed.fg
         };
-        let mut fg = ansi_to_color32(fg_ansi, true);
-        let mut bg = ansi_to_color32(indexed.bg, false);
+        let mut fg = ansi_to_color32(term_theme, fg_ansi, true);
+        let mut bg = ansi_to_color32(term_theme, indexed.bg, false);
         if indexed.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
@@ -477,8 +484,8 @@ pub fn render_terminal(
             .map(|s| s.contains_cell(&indexed, cursor_point, content.cursor.shape))
             .unwrap_or(false);
         if is_selected {
-            painter.rect_filled(cell_rect, 0.0, theme::ACCENT_BLUE.linear_multiply(0.4));
-        } else if bg != theme::TERM_BG {
+            painter.rect_filled(cell_rect, 0.0, hex(term_theme.selection));
+        } else if bg != background {
             painter.rect_filled(cell_rect, 0.0, bg);
         }
 
@@ -509,7 +516,7 @@ pub fn render_terminal(
     if let Some(ref link) = link_state.active_link {
         let highlight_alpha = if ctrl_down { 0.14 } else { 0.06 };
         let underline_color = if ctrl_down {
-            theme::ACCENT_BLUE
+            theme::DARK_ACCENT
         } else {
             Color32::from_rgb(0x60, 0xA5, 0xFA).linear_multiply(0.9)
         };
@@ -529,7 +536,7 @@ pub fn render_terminal(
             painter.rect_filled(
                 seg_rect,
                 CornerRadius::same(2),
-                theme::ACCENT_BLUE.linear_multiply(highlight_alpha),
+                theme::DARK_ACCENT.linear_multiply(highlight_alpha),
             );
             painter.line_segment(
                 [pos2(x0, y1 - 1.5), pos2(x1, y1 - 1.5)],
@@ -544,7 +551,7 @@ pub fn render_terminal(
         let cx = origin.x + cursor_point.column.0 as f32 * cell_w;
         let cy = origin.y + cur_row as f32 * cell_h;
         let cur_rect = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
-        painter.rect_filled(cur_rect, 0.0, theme::ACCENT_GREEN.linear_multiply(0.55));
+        painter.rect_filled(cur_rect, 0.0, hex(term_theme.cursor).linear_multiply(0.55));
     }
 
     // Keyboard & scroll input
@@ -554,6 +561,12 @@ pub fn render_terminal(
         let events = ui.input(|i| i.events.clone());
         for ev in events {
             match ev {
+                // Cmd+C and Cmd+X: macOS keeps Ctrl+C for the interrupt, so these only copy.
+                Event::Copy | Event::Cut if has_focus && cfg!(target_os = "macos") => {
+                    if let Some(selected) = terminal.selection_text() {
+                        ui.ctx().copy_text(selected);
+                    }
+                }
                 Event::Copy if has_focus => {
                     if !read_only {
                         let _ = cmd_tx.send(SshCommand::Data(vec![0x03]));
@@ -568,12 +581,7 @@ pub fn render_terminal(
                 }
                 Event::Paste(text) if has_focus => {
                     if !read_only {
-                        let bytes = if terminal.is_bracketed_paste() {
-                            let sanitized = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
-                            format!("\x1b[200~{sanitized}\x1b[201~").into_bytes()
-                        } else {
-                            text.into_bytes()
-                        };
+                        let bytes = paste_bytes(&text, terminal.is_bracketed_paste());
                         let _ = cmd_tx.send(SshCommand::Data(bytes));
                     }
                     link_state.popover_open = false;
@@ -645,26 +653,10 @@ pub fn render_terminal(
                         egui::MouseWheelUnit::Page => (delta.y * rows as f32).round() as i32,
                     };
                     if lines != 0 {
-                        if !read_only && terminal.is_mouse_mode() {
-                            let (col, row) = pointer_pos.map(pos_to_cell).unwrap_or((0, 0));
-                            let btn = if lines > 0 { 64 } else { 65 };
-                            let steps = lines.abs().min(10);
-                            for _ in 0..steps {
-                                let seq = encode_mouse_event(
-                                    btn,
-                                    col,
-                                    row,
-                                    true,
-                                    terminal.is_sgr_mouse(),
-                                );
-                                let _ = cmd_tx.send(SshCommand::Data(seq));
-                            }
-                        } else if !read_only && terminal.is_alt_screen() {
-                            let seq = encode_alt_scroll_bytes(lines > 0, terminal.is_app_cursor());
-                            let steps = lines.abs().min(10);
-                            for _ in 0..steps {
-                                let _ = cmd_tx.send(SshCommand::Data(seq.to_vec()));
-                            }
+                        let (col, row) = pointer_pos.map(pos_to_cell).unwrap_or((0, 0));
+                        let wheel = terminal.wheel_bytes(lines, col, row);
+                        if let Some(bytes) = wheel.filter(|_| !read_only) {
+                            let _ = cmd_tx.send(SshCommand::Data(bytes));
                         } else {
                             terminal.scroll_display(lines);
                         }
@@ -741,11 +733,62 @@ pub fn render_terminal(
             Vec2::new(bar_w, thumb_h),
         );
         let color = if active {
-            Color32::from_white_alpha(150)
+            hex(term_theme.foreground).gamma_multiply(0.6)
         } else {
-            Color32::from_white_alpha(75)
+            hex(term_theme.foreground).gamma_multiply(0.3)
         };
         painter.rect_filled(thumb_rect, bar_w * 0.5, color);
+
+        // Floating "Jump to bottom" pill when scrolled up into history
+        if display_offset > 0 {
+            let pill_w = 104.0_f32.min((rect.width() - 28.0).max(32.0));
+            let pill = Rect::from_min_size(
+                pos2(rect.right() - pill_w - 16.0, rect.bottom() - 36.0),
+                vec2(pill_w, 26.0),
+            );
+            let btn_resp = ui
+                .interact(pill, response.id.with("scroll_bottom"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let bg = if btn_resp.hovered() {
+                theme::ACCENT_BLUE
+            } else {
+                theme::DARK_SURFACE_ELEVATED
+            };
+            painter.rect(
+                pill,
+                CornerRadius::same(13),
+                bg,
+                Stroke::new(
+                    1.0,
+                    if btn_resp.hovered() {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::DARK_BORDER_STRONG
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            icons::paint(
+                &painter,
+                pos2(pill.left() + 14.0, pill.center().y),
+                regular::CARET_DOWN,
+                13.0,
+                Color32::WHITE,
+                IconStyle::Regular,
+            );
+            if pill_w >= 80.0 {
+                painter.text(
+                    pos2(pill.left() + 24.0, pill.center().y),
+                    Align2::LEFT_CENTER,
+                    &*t!("term_scroll_bottom"),
+                    theme::medium(11.5),
+                    Color32::WHITE,
+                );
+            }
+            if btn_resp.clicked() {
+                terminal.scroll_to_offset(0);
+            }
+        }
     }
 
     resized
@@ -895,7 +938,7 @@ fn render_link_popover(
                 painter.rect_filled(
                     link_btn_rect,
                     CornerRadius::same(6),
-                    theme::ACCENT_BLUE.linear_multiply(0.18 * anim_t),
+                    theme::DARK_ACCENT.linear_multiply(0.18 * anim_t),
                 );
             }
 
@@ -905,7 +948,7 @@ fn render_link_popover(
                 globe_pos,
                 regular::GLOBE,
                 14.0,
-                theme::ACCENT_BLUE.gamma_multiply(anim_t),
+                theme::DARK_ACCENT.gamma_multiply(anim_t),
                 IconStyle::Regular,
             );
 
@@ -937,7 +980,7 @@ fn render_link_popover(
 
             // Subtle external-link arrow on the right of the link pill
             let ext_color = if link_resp.hovered() {
-                theme::ACCENT_BLUE.gamma_multiply(anim_t)
+                theme::DARK_ACCENT.gamma_multiply(anim_t)
             } else {
                 theme::TOPBAR_MUTED.gamma_multiply(0.75 * anim_t)
             };
@@ -1506,29 +1549,6 @@ fn encode_key_event(key: Key, modifiers: egui::Modifiers, app_cursor: bool) -> O
     }
 }
 
-fn encode_mouse_event(btn: u8, col: usize, row: usize, pressed: bool, sgr: bool) -> Vec<u8> {
-    let cx = col + 1;
-    let cy = row + 1;
-    if sgr {
-        let suffix = if pressed { 'M' } else { 'm' };
-        format!("\x1b[<{btn};{cx};{cy}{suffix}").into_bytes()
-    } else {
-        let b = if pressed { btn } else { 3 }.saturating_add(32);
-        let x = (cx.min(223) as u8).saturating_add(32);
-        let y = (cy.min(223) as u8).saturating_add(32);
-        vec![0x1b, b'[', b'M', b, x, y]
-    }
-}
-
-fn encode_alt_scroll_bytes(scroll_up: bool, app_cursor: bool) -> &'static [u8] {
-    match (scroll_up, app_cursor) {
-        (true, true) => b"\x1bOA",
-        (true, false) => b"\x1b[A",
-        (false, true) => b"\x1bOB",
-        (false, false) => b"\x1b[B",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,21 +1604,5 @@ mod tests {
         let (cols, rows) = compute_grid_size(vec2(1224.0, 744.0), 10.0, 20.0);
         assert_eq!(cols, 120);
         assert_eq!(rows, 36);
-    }
-
-    #[test]
-    fn encodes_sgr_and_x10_mouse_events() {
-        assert_eq!(encode_mouse_event(64, 4, 9, true, true), b"\x1b[<64;5;10M");
-        assert_eq!(encode_mouse_event(0, 4, 9, false, true), b"\x1b[<0;5;10m");
-        assert_eq!(
-            encode_mouse_event(0, 0, 0, true, false),
-            vec![0x1b, b'[', b'M', 32, 33, 33]
-        );
-    }
-
-    #[test]
-    fn encodes_alt_screen_scroll_as_arrow_keys() {
-        assert_eq!(encode_alt_scroll_bytes(true, false), b"\x1b[A");
-        assert_eq!(encode_alt_scroll_bytes(false, true), b"\x1bOB");
     }
 }
