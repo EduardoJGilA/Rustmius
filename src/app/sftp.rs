@@ -170,6 +170,12 @@ impl RustmiusApp {
     }
 
     fn connect_sftp_host(&mut self, side: PaneSide, host: Host, ctx: &egui::Context) {
+        self.logs.push(
+            crate::ui::views::logs::LogCategory::Sftp,
+            crate::ui::views::logs::LogLevel::Info,
+            &host.label,
+            format!("Connecting SFTP to {}:{}...", host.hostname, host.port),
+        );
         self.close_sftp_pane(side);
         let initial_log = format!(
             "Connecting SFTP to {}@{}:{}...",
