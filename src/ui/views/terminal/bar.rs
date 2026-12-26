@@ -158,7 +158,11 @@ pub fn render_terminal_bar(
             regular::COLUMNS,
             &t!("term_bar_split"),
             muted,
-            if is_split { Some(theme::accent()) } else { None },
+            if is_split {
+                Some(theme::accent())
+            } else {
+                None
+            },
         )
     {
         action = TermBarAction::ToggleSplit;
