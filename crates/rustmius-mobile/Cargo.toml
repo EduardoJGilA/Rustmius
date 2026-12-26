@@ -4,7 +4,7 @@ version = "3.4.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Kotlin bindings to rustmius-core for the Android app"
-repository = "https://github.com/Cleboost/Rustmius"
+repository = "https://github.com/EduardoJGilA/Rustmius"
 
 [lib]
 crate-type = ["cdylib", "lib"]
