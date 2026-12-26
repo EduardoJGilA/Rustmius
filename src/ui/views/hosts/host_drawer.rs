@@ -30,6 +30,8 @@ pub struct HostModalState {
     pub os: OsKind,
     pub jump: Option<JumpHost>,
     pub group: String,
+    pub terminal_theme: Option<String>,
+    pub font_size: String,
 }
 
 impl HostModalState {
@@ -50,6 +52,8 @@ impl HostModalState {
             os: OsKind::Unknown,
             jump: None,
             group: String::new(),
+            terminal_theme: None,
+            font_size: String::new(),
         }
     }
 
@@ -76,6 +80,8 @@ impl HostModalState {
             os: host.os,
             jump: host.jump.clone(),
             group: vault.group_name(host.group_id).unwrap_or_default().into(),
+            terminal_theme: host.terminal_theme.clone(),
+            font_size: host.font_size.map(|s| s.to_string()).unwrap_or_default(),
         }
     }
 
@@ -119,6 +125,13 @@ impl HostModalState {
             ssh_config_alias: self.ssh_config_alias.clone(),
             os: self.os,
             jump: self.jump.clone(),
+            terminal_theme: self.terminal_theme.clone(),
+            font_size: self
+                .font_size
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|&s| (8..=32).contains(&s)),
             updated_at: Utc::now(),
         }
     }
@@ -322,6 +335,47 @@ pub fn render_host_panel(
                                 }
                             });
                     }
+                });
+
+                ui.add_space(10.0);
+                section_card(ui, Some(&t!("settings_terminal")), |ui| {
+                    let default_label = t!("host_theme_default");
+                    let current_name = state
+                        .terminal_theme
+                        .as_deref()
+                        .map(|id| crate::core::term_theme::by_id(id).name)
+                        .unwrap_or(&default_label);
+                    egui::ComboBox::from_id_salt("host_term_theme")
+                        .width(ui.available_width())
+                        .selected_text(current_name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.terminal_theme,
+                                None,
+                                &*t!("host_theme_default"),
+                            );
+                            for theme_item in &crate::core::term_theme::TERM_THEMES {
+                                ui.selectable_value(
+                                    &mut state.terminal_theme,
+                                    Some(theme_item.id.to_string()),
+                                    theme_item.name,
+                                );
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&*t!("term_text_size"))
+                                .font(theme::regular(12.0))
+                                .color(theme::text_muted()),
+                        );
+                        ui.add_sized(
+                            vec2(64.0, 26.0),
+                            egui::TextEdit::singleline(&mut state.font_size)
+                                .hint_text(&*t!("host_theme_default"))
+                                .font(theme::regular(12.0)),
+                        );
+                    });
                 });
             });
 

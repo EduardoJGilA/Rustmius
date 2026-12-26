@@ -556,7 +556,7 @@ type ForwardDestination = Arc<std::sync::OnceLock<(String, u16)>>;
 
 /// An authenticated session together with the jump sessions its transport runs through.
 pub(crate) struct Connection {
-    session: Arc<Handle<ClientHandler>>,
+    pub(crate) session: Arc<Handle<ClientHandler>>,
     /// Where to send connections the server opens for a remote forward. Unset rejects them.
     pub(crate) forward_to: ForwardDestination,
     _jumps: Vec<Handle<ClientHandler>>,

@@ -6,6 +6,7 @@ mod shortcuts;
 mod snippets;
 mod sync;
 
+use crate::core::monitor::{MonitorCommand, MonitorEvent, MonitorHandle, spawn_monitor_session};
 use crate::core::serial::{SerialConfig, SerialEvent, SerialSession, spawn_serial_session};
 use crate::core::ssh::{SshCommand, SshEvent, SshSession, spawn_ssh_session};
 use crate::core::term_theme;
@@ -25,6 +26,9 @@ use crate::ui::layout::sidebar::{NavSection, render_sidebar};
 use crate::ui::layout::titlebar::{
     ActiveTab, GistSyncState, SessionTabView, SplitWith, TitlebarAction, render_titlebar,
 };
+use crate::ui::modals::command_palette::{
+    CommandPaletteState, PaletteAction, render_command_palette,
+};
 use crate::ui::modals::settings::{SettingsModalState, render_settings_modal};
 use crate::ui::theme;
 use crate::ui::views::connecting::{
@@ -36,6 +40,7 @@ use crate::ui::views::hosts::{
 use crate::ui::views::hosts::{HostModalAction, HostModalState, render_host_panel};
 use crate::ui::views::hosts::{SerialModalAction, SerialModalState, render_serial_panel};
 use crate::ui::views::logs::{LogCategory, LogLevel, LogsAction, LogsState, render_logs_view};
+use crate::ui::views::server_tools::{MonitorPanelAction, MonitorPanelState, render_monitor_panel};
 use crate::ui::views::sftp::{PaneViewInfo, SftpViewAction, render_sftp_view};
 use crate::ui::views::terminal::bar::{TERM_BAR_H, TermBarAction, render_terminal_bar};
 use crate::ui::views::terminal::search::{TerminalSearch, render_search};
@@ -157,6 +162,13 @@ struct CsvImportDialog {
     message: Option<String>,
 }
 
+struct ActiveMonitor {
+    tab_id: Uuid,
+    title: String,
+    handle: MonitorHandle,
+    state: MonitorPanelState,
+}
+
 pub struct RustmiusApp {
     rt: Runtime,
     vault_path: PathBuf,
@@ -205,6 +217,8 @@ pub struct RustmiusApp {
     forwards: forwards::ForwardsState,
     snippets: crate::ui::views::snippets::SnippetsState,
     logs: LogsState,
+    command_palette: CommandPaletteState,
+    monitor: Option<ActiveMonitor>,
     term_snippets_open: Option<Uuid>,
     term_snippets_query: String,
     csv_import: Option<CsvImportDialog>,
@@ -362,6 +376,8 @@ impl RustmiusApp {
             forwards: Default::default(),
             snippets: Default::default(),
             logs: LogsState::default(),
+            command_palette: CommandPaletteState::default(),
+            monitor: None,
             term_snippets_open: None,
             term_snippets_query: String::new(),
             csv_import: None,
@@ -851,12 +867,86 @@ impl RustmiusApp {
         tab.state = TabConnectionState::Connecting;
     }
 
+    fn toggle_monitor(&mut self, tab_id: Uuid, host: Host, ctx: &egui::Context) {
+        if let Some(m) = self.monitor.take() {
+            let _ = m.handle.cmd_tx.send(MonitorCommand::Close);
+            m.handle.abort();
+            if m.tab_id == tab_id {
+                return;
+            }
+        }
+        let target = crate::storage::jump::resolve_target(&self.vault, &self.ghost_hosts, &host);
+        let handle = spawn_monitor_session(
+            self.rt.handle(),
+            target,
+            self.vault.known_hosts.clone(),
+            repaint(ctx),
+        );
+        self.monitor = Some(ActiveMonitor {
+            tab_id,
+            title: host.label.clone(),
+            handle,
+            state: MonitorPanelState {
+                loading: true,
+                ..Default::default()
+            },
+        });
+    }
+
+    fn drain_monitor_events(&mut self) {
+        let mut close_monitor = false;
+        if let Some(m) = &mut self.monitor {
+            while let Ok(evt) = m.handle.evt_rx.try_recv() {
+                match evt {
+                    MonitorEvent::Ssh(SshEvent::HostKeyVerification(prompt, reply)) => {
+                        self.pending_host_keys.push_back(PendingHostKey {
+                            tab_id: m.tab_id,
+                            prompt,
+                            reply,
+                        });
+                    }
+                    MonitorEvent::Ssh(SshEvent::CredentialPrompt(prompt, reply)) => {
+                        self.pending_credentials.push_back(PendingCredential {
+                            tab_id: m.tab_id,
+                            prompt,
+                            reply,
+                            input: String::new(),
+                            show_secret: false,
+                        });
+                    }
+                    MonitorEvent::Ssh(_) => {}
+                    MonitorEvent::Snapshot(snap) => {
+                        m.state.loading = false;
+                        m.state.error = None;
+                        m.state.snapshot = Some(snap);
+                    }
+                    MonitorEvent::ActionDone(msg) => {
+                        m.state.loading = false;
+                        m.state.status_msg = Some(msg);
+                    }
+                    MonitorEvent::Error(err) => {
+                        m.state.loading = false;
+                        m.state.error = Some(err);
+                    }
+                    MonitorEvent::Closed => {
+                        m.state.loading = false;
+                        if m.state.snapshot.is_none() && m.state.error.is_none() {
+                            close_monitor = true;
+                        }
+                    }
+                }
+            }
+        }
+        if close_monitor {
+            self.monitor = None;
+        }
+    }
+
     fn handle_shortcut(&mut self, shortcut: Shortcut, ctx: &egui::Context) {
         match shortcut {
             Shortcut::FindHost => {
-                self.active = ActiveTab::Vaults;
-                self.nav = NavSection::Hosts;
-                focus_host_search(ctx);
+                self.command_palette.toggle();
+                let _ = focus_host_search;
             }
             Shortcut::CloseTab => {
                 if self.settings_modal.open {
@@ -1377,6 +1467,7 @@ impl eframe::App for RustmiusApp {
         self.drain_share_start_events(ctx);
         self.drain_sftp_events(ctx);
         self.drain_forward_events();
+        self.drain_monitor_events();
         self.drain_sync_events(ctx);
         while let Ok(uri) = self.ipc_rx.try_recv() {
             self.pending_ipc_uris.push_back(uri);
@@ -1731,6 +1822,7 @@ impl eframe::App for RustmiusApp {
         let mut close_tab_id: Option<Uuid> = None;
         let mut reconnect_tab_id: Option<Uuid> = None;
         let mut open_sftp_host: Option<Host> = None;
+        let mut toggle_monitor_req: Option<(Uuid, Host)> = None;
         let mut open_snippets_nav = false;
         let mut insert_snippet: Option<(Uuid, Uuid)> = None;
         let mut toggle_split_from_bar = false;
@@ -1739,7 +1831,51 @@ impl eframe::App for RustmiusApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.active {
                 ActiveTab::Session(id) => {
-                    let area = ui.max_rect();
+                    let full_central = ui.max_rect();
+                    let monitor_open_here = self
+                        .monitor
+                        .as_ref()
+                        .is_some_and(|m| m.tab_id == id);
+                    let (area, monitor_rect) = if monitor_open_here && full_central.width() > 640.0 {
+                        let mon_w = 340.0_f32.min(full_central.width() * 0.4);
+                        (
+                            full_central.with_max_x(full_central.right() - mon_w),
+                            Some(full_central.with_min_x(full_central.right() - mon_w)),
+                        )
+                    } else {
+                        (full_central, None)
+                    };
+                    if let (Some(mon_rect), Some(m)) = (monitor_rect, self.monitor.as_mut()) {
+                        let mut mon_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(mon_rect));
+                        match render_monitor_panel(&mut mon_ui, &m.title, &mut m.state) {
+                            MonitorPanelAction::Refresh => {
+                                m.state.loading = true;
+                                m.state.status_msg = None;
+                                let _ = m.handle.cmd_tx.send(MonitorCommand::Refresh);
+                            }
+                            MonitorPanelAction::DockerAction { id: cid, action } => {
+                                m.state.loading = true;
+                                let _ = m
+                                    .handle
+                                    .cmd_tx
+                                    .send(MonitorCommand::Docker { id: cid, action });
+                            }
+                            MonitorPanelAction::ServiceAction { unit, action } => {
+                                m.state.loading = true;
+                                let _ = m
+                                    .handle
+                                    .cmd_tx
+                                    .send(MonitorCommand::Service { unit, action });
+                            }
+                            MonitorPanelAction::Close => {
+                                let _ = m.handle.cmd_tx.send(MonitorCommand::Close);
+                                m.handle.abort();
+                                self.monitor = None;
+                            }
+                            MonitorPanelAction::None => {}
+                        }
+                    }
                     let panes = match split {
                         None => vec![(id, area)],
                         Some([left, right]) => {
@@ -1787,7 +1923,18 @@ impl eframe::App for RustmiusApp {
                                 full_area.min,
                                 egui::pos2(full_area.right(), bar_rect.top()),
                             );
-                            let term_theme = term_theme::by_id(&self.app_settings.terminal_theme);
+                            let host_theme_id = tab
+                                .reconnect_to
+                                .as_ref()
+                                .and_then(|h| h.terminal_theme.as_deref())
+                                .unwrap_or(&self.app_settings.terminal_theme);
+                            let host_font_size = tab
+                                .reconnect_to
+                                .as_ref()
+                                .and_then(|h| h.font_size)
+                                .map(f32::from)
+                                .unwrap_or(self.app_settings.text_size);
+                            let term_theme = term_theme::by_id(host_theme_id);
                             let mut term_ui = ui.new_child(egui::UiBuilder::new().max_rect(term_rect));
                             term_ui.push_id(tab.id, |ui| {
                                 let cmd_tx = match &tab.transport {
@@ -1811,16 +1958,17 @@ impl eframe::App for RustmiusApp {
                                     &mut tab.terminal,
                                     cmd_tx,
                                     term_theme,
-                                    self.app_settings.text_size,
+                                    host_font_size,
                                     self.app_settings.copy_on_select,
                                     self.app_settings.bright_bold,
                                     self.app_settings.language,
                                     guest_read_only,
                                     tab.is_guest,
-                                    // The search box or snippets popover, when open, keeps the keys.
+                                    // The search box, snippets popover, or command palette keeps the keys.
                                     tab.id == id
                                         && tab.search.is_none()
-                                        && self.term_snippets_open != Some(tab.id),
+                                        && self.term_snippets_open != Some(tab.id)
+                                        && !self.command_palette.open,
                                 ) && let Some(host) = &tab.share_host
                                 {
                                     host.broadcast_resize(cols as u32, rows as u32);
@@ -1843,6 +1991,11 @@ impl eframe::App for RustmiusApp {
                             ) {
                                 TermBarAction::OpenSftp => {
                                     open_sftp_host = tab.reconnect_to.clone();
+                                }
+                                TermBarAction::ToggleMonitor => {
+                                    if let Some(host) = tab.reconnect_to.clone() {
+                                        toggle_monitor_req = Some((tab.id, host));
+                                    }
                                 }
                                 TermBarAction::OpenSnippets => {
                                     self.active = ActiveTab::Session(tab.id);
@@ -2079,6 +2232,35 @@ impl eframe::App for RustmiusApp {
         self.handle_sftp_action(sftp_action, ctx);
         if let Some(host) = open_sftp_host {
             self.open_host_in_sftp(host, ctx);
+        }
+        if let Some((tab_id, host)) = toggle_monitor_req {
+            self.toggle_monitor(tab_id, host, ctx);
+        }
+        let active_session_id = match self.active {
+            ActiveTab::Session(id) => Some(id),
+            _ => None,
+        };
+        match render_command_palette(
+            ctx,
+            &mut self.command_palette,
+            &self.vault,
+            active_session_id.is_some(),
+        ) {
+            PaletteAction::ConnectHost(h) => self.connect_host(h, ctx),
+            PaletteAction::OpenHostSftp(h) => self.open_host_in_sftp(h, ctx),
+            PaletteAction::InsertSnippet(snip_id) => {
+                if let Some(tab_id) = active_session_id {
+                    self.send_snippet(snip_id, tab_id, false);
+                }
+            }
+            PaletteAction::ToggleForward(fwd_id) => self.toggle_forward(fwd_id, ctx),
+            PaletteAction::Navigate(nav) => {
+                self.active = ActiveTab::Vaults;
+                self.nav = nav;
+            }
+            PaletteAction::OpenSftp => self.active = ActiveTab::Sftp,
+            PaletteAction::OpenSettings => self.settings_modal.open = true,
+            PaletteAction::None => {}
         }
         if let Some((snip_id, tab_id)) = insert_snippet {
             self.send_snippet(snip_id, tab_id, false);

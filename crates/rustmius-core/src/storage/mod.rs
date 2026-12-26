@@ -85,6 +85,10 @@ pub struct Host {
     pub os: OsKind,
     #[serde(default)]
     pub jump: Option<JumpHost>,
+    #[serde(default)]
+    pub terminal_theme: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<u8>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -115,6 +119,8 @@ impl Host {
             ssh_config_alias: None,
             os: OsKind::Unknown,
             jump: None,
+            terminal_theme: None,
+            font_size: None,
             updated_at: Utc::now(),
         }
     }

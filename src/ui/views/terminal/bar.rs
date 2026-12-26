@@ -13,6 +13,7 @@ pub const TERM_BAR_H: f32 = 28.0;
 pub enum TermBarAction {
     None,
     OpenSftp,
+    ToggleMonitor,
     OpenSnippets,
     ToggleFind,
     ToggleSplit,
@@ -194,6 +195,21 @@ pub fn render_terminal_bar(
         )
     {
         action = TermBarAction::OpenSnippets;
+    }
+
+    if can_sftp
+        && bar_button(
+            ui,
+            ui.scope_id().with((tab_id, "tbar_monitor")),
+            &mut right_x,
+            cy,
+            regular::HARD_DRIVES,
+            &t!("monitor_title"),
+            muted,
+            Some(theme::ACCENT_GREEN),
+        )
+    {
+        action = TermBarAction::ToggleMonitor;
     }
 
     if can_sftp
