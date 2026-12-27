@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to build/publish (e.g. v3.4.10)'
+        required: true
+        type: string
   workflow_call:
     inputs:
       tag_name:
@@ -85,9 +91,11 @@ jobs:
 
   build-macos:
     name: Build (${{ matrix.name }})
-    runs-on: macos-latest
+    # Use macos-15-intel to avoid GitHub's saturated macOS arm64 runner pool;
+    # Xcode's universal macOS SDK cross-compiles both aarch64 and x86_64 cleanly.
+    runs-on: macos-15-intel
     continue-on-error: true
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -126,6 +134,7 @@ jobs:
       - name: Package Rustmius.app
         env:
           RUSTMIUS_BIN: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
+          RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
         run: |
           ./packages/macos/install.sh dist
           ditto -c -k --keepParent dist/Rustmius.app "$RUSTMIUS_BIN.app.zip"

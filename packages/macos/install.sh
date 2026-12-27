@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 dest="${1:-/Applications}"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version="${RUSTMIUS_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
+version="${version#v}"
 
 bin="${RUSTMIUS_BIN:-}"
 if [ -z "$bin" ]; then
