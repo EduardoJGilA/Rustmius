@@ -14,6 +14,7 @@ const MAX_LOG_ENTRIES: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogCategory {
     Ssh,
+    Local,
     Sftp,
     #[allow(dead_code)]
     Sync,
@@ -79,6 +80,7 @@ impl LogsState {
             .map(|e| {
                 let cat = match e.category {
                     LogCategory::Ssh => "SSH",
+                    LogCategory::Local => "LOCAL",
                     LogCategory::Sftp => "SFTP",
                     LogCategory::Sync => "SYNC",
                 };
@@ -233,6 +235,8 @@ pub fn render_logs_view(ui: &mut Ui, state: &mut LogsState) -> LogsAction {
                     (_, LogLevel::Error) => ("ERR", theme::DANGER),
                     (LogCategory::Ssh, LogLevel::Success) => ("SSH", theme::ACCENT_GREEN),
                     (LogCategory::Ssh, _) => ("SSH", theme::ACCENT_BLUE),
+                    (LogCategory::Local, LogLevel::Success) => ("LOCAL", theme::ACCENT_GREEN),
+                    (LogCategory::Local, _) => ("LOCAL", theme::ACCENT_BLUE),
                     (LogCategory::Sftp, LogLevel::Success) => ("SFTP", theme::ACCENT_GREEN),
                     (LogCategory::Sftp, _) => ("SFTP", theme::ACCENT_ORANGE),
                     (LogCategory::Sync, _) => ("SYNC", theme::accent()),

@@ -11,6 +11,7 @@
 
 - **Native Pure-Rust SSH (`russh`)**: Supports SSH Agent (`SSH_AUTH_SOCK` & `~/.bitwarden-ssh-agent.sock`), private keys, password auth, jump hosts (`ProxyJump` & `-J`), and automatic remote OS detection with vector distro badges.
 - **High-Performance Terminal (`alacritty_terminal`)**: Full 256-color/truecolor ANSI rendering, 24 built-in terminal color themes (Dracula, Tokyo Night, Nord, Catppuccin...), split screen, in-terminal search, floating quick-insert Snippets popover, direct Terminal ↔ SFTP switching, and native vector Unicode Braille rendering.
+- **Local Terminal**: Open the shells of your own computer (PowerShell, CMD, Git Bash, WSL, zsh, bash, fish) in tabs next to your SSH sessions.
 - **Host Manager & Discovery**: Grid and compact list views, collapsible host groups, drag-and-drop reordering, quick-connect bar (`ssh user@host -p 2222`), and one-click import from `~/.ssh/config`, CSV, or Termius ([tools/termius](tools/termius/README.md)).
 - **Dual-Pane SFTP Browser**: Local ↔ Remote and Remote ↔ Remote transfers, drag-and-drop, progress bar with cancel, quick toolbar (transfer, new folder, hidden files, refresh), and 1-click open in terminal.
 - **Port Forwarding & Snippets**: Saved local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) tunnels; reusable snippets (insert never auto-executes).
@@ -72,6 +73,7 @@ cargo test --workspace
 | Action | macOS | Linux / Windows |
 |---|---|---|
 | Find a host or connect | `Cmd+K` or `Cmd+T` | `Ctrl+Shift+K` or `Ctrl+Shift+T` |
+| Open a terminal of this computer | `Cmd+L` | `Ctrl+Shift+L` |
 | Close the session | `Cmd+W` | `Ctrl+Shift+W` |
 | Find text in the terminal | `Cmd+F` | `Ctrl+Shift+F` |
 | Split the screen with another session, or undo it | `Cmd+D` | `Ctrl+Shift+D` |
@@ -86,7 +88,7 @@ cargo test --workspace
 - `crates/rustmius-core/`: UI-independent shared Rust core for desktop and Android: async SSH (`russh` + `tokio`), SFTP, tunnels, terminal state (`alacritty_terminal`), encrypted local vault, `~/.ssh/config` / CSV / Termius importers, and Gist sync.
 - `crates/rustmius-mobile/`: UniFFI Kotlin bindings to `rustmius-core`.
 - `android/`: Native Android app (Kotlin, Jetpack Compose, Material 3).
-- `src/core/`: Desktop-only serial, multiplayer, and IPC.
+- `src/core/`: Desktop-only local shells, serial, multiplayer, and IPC.
 - `src/ui/`: Custom frameless native `egui` desktop interface with Inter typography and Tabler icons.
 - `locales/`: Compile-time checked English, Spanish, and French localization tables (`en.yml`, `es.yml`, `fr.yml`).
 
