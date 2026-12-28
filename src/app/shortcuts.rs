@@ -6,6 +6,8 @@ use egui::{Event, InputState, Key, Modifiers};
 pub(super) enum Shortcut {
     /// Go to the hosts with the cursor in the search bar.
     FindHost,
+    /// Open a shell of this computer.
+    LocalTerminal,
     CloseTab,
     /// Open the search box of the terminal.
     FindText,
@@ -43,6 +45,7 @@ fn shortcut_for(key: Key, modifiers: Modifiers) -> Option<Shortcut> {
     if modifiers.matches_logically(letter_modifiers()) {
         match key {
             Key::T | Key::K => return Some(Shortcut::FindHost),
+            Key::L => return Some(Shortcut::LocalTerminal),
             Key::W => return Some(Shortcut::CloseTab),
             Key::F => return Some(Shortcut::FindText),
             Key::D => return Some(Shortcut::Split),
@@ -120,12 +123,14 @@ mod tests {
         for (key, modifiers, expected) in [
             (Key::K, letter, Some(Shortcut::FindHost)),
             (Key::T, letter, Some(Shortcut::FindHost)),
+            (Key::L, letter, Some(Shortcut::LocalTerminal)),
             (Key::W, letter, Some(Shortcut::CloseTab)),
             (Key::F, letter, Some(Shortcut::FindText)),
             (Key::D, letter, Some(Shortcut::Split)),
             (Key::Num3, command(), Some(Shortcut::SelectTab(2))),
             (Key::W, ctrl, None),
             (Key::D, ctrl, None),
+            (Key::L, ctrl, None),
             (Key::K, Modifiers::NONE, None),
         ] {
             input.events = vec![press(key, modifiers, false)];

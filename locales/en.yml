@@ -277,6 +277,8 @@ sftp_reupload_upload: "Upload"
 sftp_reupload_always: "Always upload this file"
 
 # Serial port
+local_terminal: "Local terminal"
+local_shell: "Shell of the local terminal"
 serial: "Serial"
 serial_subtitle: "Open a local USB / UART console"
 serial_port: "Port"

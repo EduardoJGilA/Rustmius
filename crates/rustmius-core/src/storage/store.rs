@@ -63,6 +63,8 @@ pub struct AppSettings {
     pub text_size: f32,
     pub copy_on_select: bool,
     pub bright_bold: bool,
+    /// Program of the local terminal. Empty for the preferred shell of the computer.
+    pub local_shell: String,
     /// The password itself lives in the OS keyring.
     pub auto_unlock: bool,
     /// Legacy plaintext copy, only read so it can be moved into the OS keyring.
@@ -84,6 +86,7 @@ impl Default for AppSettings {
             text_size: 14.0,
             copy_on_select: false,
             bright_bold: false,
+            local_shell: String::new(),
             auto_unlock: false,
             auto_unlock_password: None,
             host_sort_mode: HostSortMode::Custom,

@@ -2,11 +2,13 @@
 
 mod term_themes;
 
+use crate::core::local_shell::{LocalShell, available_shells};
 use crate::i18n::Language;
 use crate::storage::gist_sync::SyncConfig;
 use crate::storage::store::{AppSettings, AppTheme};
 use crate::ui::components::popover::{MenuEntry, MenuIcon, render_popover_menu};
 use crate::ui::components::segmented::segmented_control;
+use crate::ui::components::select::select_trigger;
 use crate::ui::components::setting_row::setting_row;
 use crate::ui::media::avatar;
 use crate::ui::media::icons::{self, IconStyle, bold, fill, regular};
@@ -35,6 +37,9 @@ pub struct SettingsModalState {
     pub open: bool,
     pub tab: SettingsTab,
     pub lang_menu_open: bool,
+    pub shell_menu_open: bool,
+    /// Looked for when the terminal page opens, not on every frame.
+    shells: Option<Vec<LocalShell>>,
     pub sync_step: SyncOnboardingStep,
     pub token_input: String,
     pub show_token: bool,
@@ -55,6 +60,8 @@ impl Default for SettingsModalState {
             open: false,
             tab: SettingsTab::General,
             lang_menu_open: false,
+            shell_menu_open: false,
+            shells: None,
             sync_step: SyncOnboardingStep::ChooseMode,
             token_input: String::new(),
             show_token: false,
@@ -508,6 +515,12 @@ pub fn render_settings_modal(
                     }
                 }
                 SettingsTab::Terminal => {
+                    let mut shell_anchor = None;
+                    let shells = state.shells.get_or_insert_with(available_shells);
+                    let shell = shells
+                        .iter()
+                        .position(|s| s.id() == settings.local_shell)
+                        .unwrap_or(0);
                     egui::ScrollArea::vertical().show(&mut content_ui, |ui| {
                         settings_card(ui, |ui| {
                             ui.label(
@@ -556,6 +569,14 @@ pub fn render_settings_modal(
                                         }
                                     },
                                 );
+                            });
+                            ui.add_space(10.0);
+
+                            setting_row(ui, &t!("local_shell"), None, |ui| {
+                                let name = shells.get(shell).map_or("", |s| s.name.as_str());
+                                let open = &mut state.shell_menu_open;
+                                shell_anchor =
+                                    Some(select_trigger(ui, vec2(190.0, 30.0), name, open));
                             });
                             ui.add_space(10.0);
 
@@ -618,6 +639,28 @@ pub fn render_settings_modal(
                                 term_themes::theme_grid(ui, &mut settings.terminal_theme);
                         });
                     });
+                    let entries: Vec<MenuEntry> = shells
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let icon =
+                                MenuIcon::Phosphor(regular::TERMINAL_WINDOW, IconStyle::Regular);
+                            MenuEntry::item(i, icon, &s.name, i == shell)
+                        })
+                        .collect();
+                    if let Some(anchor) = shell_anchor
+                        && let Some(i) = render_popover_menu(
+                            ctx,
+                            "settings_shell_popover",
+                            anchor,
+                            190.0,
+                            &mut state.shell_menu_open,
+                            &entries,
+                        )
+                    {
+                        settings.local_shell = shells[i].id();
+                        settings_changed = true;
+                    }
                 }
                 SettingsTab::SyncVault => {
                     egui::ScrollArea::vertical().show(&mut content_ui, |ui| {
