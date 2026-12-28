@@ -1,5 +1,6 @@
 //! State types and path/permission helpers for the two-panel SFTP UI.
 
+use super::preview::ImagePreview;
 use crate::core::sftp::{FileEntry, SortColumn, default_local_dir, sort_entries};
 use crate::storage::{Host, HostSource, OsKind};
 use egui::{Color32, Pos2, Rect};
@@ -262,8 +263,13 @@ pub struct SftpTransfer {
     pub is_upload: bool,
 }
 
-#[derive(Debug, Default, Clone)]
+pub(super) fn can_preview(entry: &FileEntry) -> bool {
+    !entry.is_dir && crate::core::sftp::media_kind(&entry.name).is_some()
+}
+
+#[derive(Default)]
 pub struct SftpUiState {
+    pub preview: Option<ImagePreview>,
     pub context_menu: Option<SftpContextMenu>,
     pub actions_menu: Option<SftpActionsMenu>,
     pub dialog: Option<SftpDialog>,
@@ -321,6 +327,10 @@ pub enum SftpViewAction {
         from: PaneSide,
         entry: FileEntry,
         target_name: String,
+    },
+    Preview {
+        side: PaneSide,
+        entry: FileEntry,
     },
     OpenWith {
         side: PaneSide,

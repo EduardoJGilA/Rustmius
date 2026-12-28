@@ -4,8 +4,10 @@ mod dialogs;
 mod menus;
 mod panel;
 mod picker;
+mod preview;
 mod state;
 
+pub use preview::ImagePreview;
 pub use state::{
     PaneSide, PaneStatus, PaneViewInfo, PanelState, ReuploadChoice, SftpDialog, SftpTransfer,
     SftpUiState, SftpViewAction, join_path, parent_path,
@@ -134,6 +136,8 @@ pub fn render_sftp_view(
     {
         out = dlg_action;
     }
+
+    preview::render_preview(ui.ctx(), &mut ui_state.preview);
 
     if let Some(t) = ui_state.transfers.last().cloned() {
         let bar_rect = Rect::from_min_max(pos2(total.left(), total.bottom() - 36.0), total.max);
@@ -288,6 +292,7 @@ fn render_pane(
             ) {
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
                 PanelAction::Refresh => SftpViewAction::Refresh(side),
+                PanelAction::Preview(entry) => SftpViewAction::Preview { side, entry },
                 PanelAction::OpenTerminal => SftpViewAction::OpenTerminal(side),
                 PanelAction::TransferSelected(entries) => SftpViewAction::CopyToTarget {
                     from: side,
@@ -318,6 +323,7 @@ fn render_pane(
             ) {
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
                 PanelAction::Refresh => SftpViewAction::Refresh(side),
+                PanelAction::Preview(entry) => SftpViewAction::Preview { side, entry },
                 PanelAction::OpenTerminal => SftpViewAction::OpenTerminal(side),
                 PanelAction::TransferSelected(entries) => SftpViewAction::CopyToTarget {
                     from: side,

@@ -1,3 +1,4 @@
+use crate::core::sftp::media::{Attachment, upload_attachments};
 use crate::repaint::Repaint;
 use crate::storage::jump::{ConnectTarget, Hop};
 use crate::storage::known_hosts::{
@@ -13,10 +14,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// Progress of a [`SshCommand::Attach`].
+#[derive(Debug)]
+pub enum AttachEvent {
+    Started,
+    /// The remote paths, ready to be typed.
+    Done(String),
+    Failed(String),
+}
+
 #[derive(Debug)]
 pub enum SshCommand {
     Data(Vec<u8>),
-    Resize { cols: u32, rows: u32 },
+    Resize {
+        cols: u32,
+        rows: u32,
+    },
+    /// Uploads files and answers with their paths. Own SSH sessions only.
+    Attach(Vec<Attachment>),
     Close,
 }
 
@@ -56,6 +71,7 @@ pub enum SshEvent {
     OsDetected(OsKind),
     Output(Vec<u8>),
     ExitStatus(u32),
+    Attach(AttachEvent),
     Error(String),
     Closed,
     HostKeyVerification(
@@ -687,6 +703,20 @@ async fn run_ssh(
                     }
                     Some(SshCommand::Resize { cols, rows }) => {
                         channel.window_change(cols, rows, 0, 0).await?;
+                    }
+                    Some(SshCommand::Attach(files)) => {
+                        let _ = evt_tx.send(SshEvent::Attach(AttachEvent::Started)).await;
+                        ctx.request_repaint();
+                        let (session, evt_tx, ctx) = (session.opener(), evt_tx.clone(), ctx.clone());
+                        // On its own channel, so the terminal keeps working meanwhile.
+                        tokio::spawn(async move {
+                            let event = match upload_attachments(&session, files).await {
+                                Ok(paths) => AttachEvent::Done(paths),
+                                Err(e) => AttachEvent::Failed(format!("{e:#}")),
+                            };
+                            let _ = evt_tx.send(SshEvent::Attach(event)).await;
+                            ctx.request_repaint();
+                        });
                     }
                     Some(SshCommand::Close) | None => {
                         let _ = channel.eof().await;

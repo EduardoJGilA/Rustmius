@@ -1,15 +1,15 @@
 use super::RustmiusApp;
 use super::modals::{PendingCredential, PendingHostKey};
 use crate::core::sftp::{
-    FileEntry, SftpCommand, SftpEvent, SftpHandle, list_local_dir, local_chmod, local_copy,
-    local_create_dir, local_delete, local_rename, spawn_sftp_session,
+    FileEntry, MediaKind, SftpCommand, SftpEvent, SftpHandle, list_local_dir, local_chmod,
+    local_copy, local_create_dir, local_delete, local_rename, media_kind, spawn_sftp_session,
 };
 use crate::core::ssh::SshEvent;
 use crate::storage::jump::resolve_target;
 use crate::storage::{Host, HostSource, OsKind};
 use crate::ui::views::sftp::{
-    PaneSide, PaneStatus, PanelState, ReuploadChoice, SftpDialog, SftpUiState, SftpViewAction,
-    join_path, parent_path,
+    ImagePreview, PaneSide, PaneStatus, PanelState, ReuploadChoice, SftpDialog, SftpUiState,
+    SftpViewAction, join_path, parent_path,
 };
 use chrono::Utc;
 use std::path::PathBuf;
@@ -229,6 +229,7 @@ impl RustmiusApp {
         let mut open_files: Vec<PathBuf> = Vec::new();
         let mut transfer_updates: Vec<crate::ui::views::sftp::SftpTransfer> = Vec::new();
         let mut transfer_done: Vec<u64> = Vec::new();
+        let mut previewed: Option<(String, Result<Vec<u8>, String>)> = None;
 
         {
             let pane = self.sftp.pane_mut(side);
@@ -274,7 +275,8 @@ impl RustmiusApp {
                                     reply,
                                 });
                             }
-                            SshEvent::Output(_) | SshEvent::ExitStatus(_) => {}
+                            SshEvent::Output(_) | SshEvent::ExitStatus(_) | SshEvent::Attach(_) => {
+                            }
                         },
                         SftpEvent::Log(msg) => {
                             pane.logs.push(msg);
@@ -306,6 +308,8 @@ impl RustmiusApp {
                         } => {
                             relays.push((temp_path, target_name, is_dir));
                         }
+                        SftpEvent::Preview { path, content } => previewed = Some((path, content)),
+                        SftpEvent::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
                         SftpEvent::OpenLocalFile(path) => {
                             open_files.push(path);
                         }
@@ -335,6 +339,16 @@ impl RustmiusApp {
             }
             if clear_handle {
                 pane.handle = None;
+            }
+        }
+
+        if let Some((path, content)) = previewed
+            && let Some(preview) = &mut self.sftp.ui_state.preview
+            && preview.path == path
+        {
+            match content {
+                Ok(bytes) => preview.load(ctx, move || Ok(bytes)),
+                Err(e) => preview.fail(e),
             }
         }
 
@@ -689,6 +703,35 @@ impl RustmiusApp {
                 target_name,
             } => {
                 self.copy_between_sftp_panes(from, entry, target_name);
+            }
+            SftpViewAction::Preview { side, entry } => {
+                let Some(kind) = media_kind(&entry.name) else {
+                    return;
+                };
+                let pane = self.sftp.pane(side);
+                let local = pane.status == PaneStatus::Local;
+                let path = if local {
+                    let dir = std::path::Path::new(&pane.panel.path);
+                    dir.join(&entry.name).to_string_lossy().into_owned()
+                } else {
+                    join_path(&pane.panel.path, &entry.name)
+                };
+                match (kind, &pane.handle) {
+                    (MediaKind::Stream(_), _) if local => open_with_os(path.as_ref()),
+                    (MediaKind::Stream(mime), Some(handle)) => {
+                        let _ = handle.cmd_tx.send(SftpCommand::Stream(path, mime));
+                    }
+                    (MediaKind::Image, handle) => {
+                        let mut preview = ImagePreview::new(path.clone(), entry.name);
+                        if local {
+                            preview.load(ctx, move || Ok(std::fs::read(path)?));
+                        } else if let Some(handle) = handle {
+                            let _ = handle.cmd_tx.send(SftpCommand::Preview(path));
+                        }
+                        self.sftp.ui_state.preview = Some(preview);
+                    }
+                    _ => {}
+                }
             }
             SftpViewAction::OpenWith { side, entry } => {
                 let pane = self.sftp.pane(side);

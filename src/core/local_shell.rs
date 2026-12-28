@@ -296,6 +296,8 @@ async fn run(
                         tracing::warn!("Failed to resize the local terminal: {e:#}");
                     }
                 }
+                // Only sent to servers: local programs can already read local files.
+                Some(SshCommand::Attach(_)) => {}
                 Some(SshCommand::Close) | None => break None,
             }
         }

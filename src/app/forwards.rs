@@ -139,7 +139,10 @@ impl RustmiusApp {
                             reply,
                         });
                     }
-                    SshEvent::OsDetected(_) | SshEvent::Output(_) | SshEvent::ExitStatus(_) => {}
+                    SshEvent::OsDetected(_)
+                    | SshEvent::Output(_)
+                    | SshEvent::ExitStatus(_)
+                    | SshEvent::Attach(_) => {}
                 }
             }
             if closed {
