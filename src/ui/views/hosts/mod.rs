@@ -55,6 +55,7 @@ pub enum HostGridAction {
     ImportCsv,
     ImportGhost(Host),
     QuickConnect(String),
+    OpenLocalTerminal,
     OpenSerial,
 }
 
@@ -295,49 +296,49 @@ fn render_header(
         *sort_menu_open = false;
     }
 
-    // Serial port button right next to `+ New host`
-    let serial_label = t!("serial");
-    let serial_font = theme::semibold(13.0);
-    let serial_text_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(
-            serial_label.to_string(),
-            serial_font.clone(),
-            theme::text_primary(),
-        )
-        .size()
-        .x
-    });
-    let serial_w = 10.0 + 15.0 + 6.0 + serial_text_w + 10.0;
-    let serial_rect = Rect::from_min_size(
-        pos2(new_host.right() + 10.0, cy - btn_h / 2.0),
-        vec2(serial_w, btn_h),
-    );
-    let serial_resp = ui
-        .interact(serial_rect, ui.scope_id().with("tb_serial"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if serial_resp.hovered() {
-        painter.rect_filled(serial_rect, CornerRadius::same(6), theme::shade(12));
-    }
-    icons::paint(
-        &painter,
-        pos2(serial_rect.left() + 17.5, serial_rect.center().y),
-        regular::PLUG,
-        15.0,
-        theme::icon(),
-        IconStyle::Regular,
-    );
-    painter.text(
-        pos2(serial_rect.left() + 31.0, serial_rect.center().y),
-        Align2::LEFT_CENTER,
-        serial_label,
-        serial_font,
-        theme::text_primary(),
-    );
-    if serial_resp.clicked() {
-        *action = HostGridAction::OpenSerial;
-        *new_host_menu_open = false;
-        *view_menu_open = false;
-        *sort_menu_open = false;
+    // Terminal of this computer and serial port, next to `+ New host`
+    let mut x = new_host.right() + 10.0;
+    for (id, glyph, label, opens) in [
+        (
+            "tb_local",
+            regular::TERMINAL_WINDOW,
+            t!("local_terminal"),
+            HostGridAction::OpenLocalTerminal,
+        ),
+        (
+            "tb_serial",
+            regular::PLUG,
+            t!("serial"),
+            HostGridAction::OpenSerial,
+        ),
+    ] {
+        let font = theme::semibold(13.0);
+        let text = painter.layout_no_wrap(label.into_owned(), font, theme::text_primary());
+        let width = 10.0 + 15.0 + 6.0 + text.size().x + 10.0;
+        let rect = Rect::from_min_size(pos2(x, cy - btn_h / 2.0), vec2(width, btn_h));
+        x = rect.right() + 4.0;
+        let resp = ui
+            .interact(rect, ui.scope_id().with(id), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(6), theme::shade(12));
+        }
+        icons::paint(
+            &painter,
+            pos2(rect.left() + 17.5, cy),
+            glyph,
+            15.0,
+            theme::icon(),
+            IconStyle::Regular,
+        );
+        let text_pos = pos2(rect.left() + 31.0, cy - text.size().y / 2.0);
+        painter.galley(text_pos, text, theme::text_primary());
+        if resp.clicked() {
+            *action = opens;
+            *new_host_menu_open = false;
+            *view_menu_open = false;
+            *sort_menu_open = false;
+        }
     }
 
     // Right-aligned view toggles

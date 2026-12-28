@@ -38,6 +38,7 @@ pub enum PaletteAction {
     ToggleForward(Uuid),
     Navigate(NavSection),
     OpenSftp,
+    OpenLocalTerminal,
     OpenSettings,
 }
 
@@ -47,6 +48,7 @@ enum EntryKind {
     Forward(Uuid),
     Nav(NavSection),
     Sftp,
+    LocalTerminal,
     Settings,
 }
 
@@ -142,6 +144,11 @@ pub fn render_command_palette(
     }
 
     let navs = [
+        (
+            regular::TERMINAL_WINDOW,
+            t!("local_terminal").into_owned(),
+            EntryKind::LocalTerminal,
+        ),
         (
             regular::HARD_DRIVES,
             t!("nav_hosts").into_owned(),
@@ -402,6 +409,7 @@ pub fn render_command_palette(
             EntryKind::Forward(id) => PaletteAction::ToggleForward(id),
             EntryKind::Nav(nav) => PaletteAction::Navigate(nav),
             EntryKind::Sftp => PaletteAction::OpenSftp,
+            EntryKind::LocalTerminal => PaletteAction::OpenLocalTerminal,
             EntryKind::Settings => PaletteAction::OpenSettings,
         };
     }

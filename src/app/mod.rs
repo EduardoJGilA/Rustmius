@@ -6,6 +6,7 @@ mod shortcuts;
 mod snippets;
 mod sync;
 
+use crate::core::local_shell;
 use crate::core::monitor::{MonitorCommand, MonitorEvent, MonitorHandle, spawn_monitor_session};
 use crate::core::serial::{SerialConfig, SerialEvent, SerialSession, spawn_serial_session};
 use crate::core::ssh::{SshCommand, SshEvent, SshSession, spawn_ssh_session};
@@ -118,6 +119,8 @@ struct TerminalTab {
     search: Option<TerminalSearch>,
     raw_history: Vec<u8>,
     is_guest: bool,
+    /// A shell of this computer.
+    is_local: bool,
     guest_room_state:
         Option<std::sync::Arc<std::sync::Mutex<Option<crate::core::multiplayer::RoomState>>>>,
 }
@@ -489,6 +492,7 @@ impl RustmiusApp {
             search: None,
             raw_history: Vec::new(),
             is_guest: false,
+            is_local: false,
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -525,6 +529,52 @@ impl RustmiusApp {
             search: None,
             raw_history: Vec::new(),
             is_guest: false,
+            is_local: false,
+            guest_room_state: None,
+        });
+        self.active = ActiveTab::Session(id);
+    }
+
+    /// Opens a shell of this computer in a new tab.
+    fn open_local_terminal(&mut self, ctx: &egui::Context) {
+        let content_size = ctx.content_rect().size();
+        let avail = egui::vec2(content_size.x, (content_size.y - 40.0).max(100.0));
+        let (cols, rows) = estimate_terminal_grid(ctx, self.app_settings.text_size, avail);
+        let Some(shell) = local_shell::preferred_shell(&self.app_settings.local_shell) else {
+            let title = t!("local_terminal");
+            let message = "No shell was found on this computer.";
+            self.logs
+                .push(LogCategory::Local, LogLevel::Error, title, message);
+            return;
+        };
+        let name = shell.name.clone();
+        let session =
+            local_shell::spawn_local_shell(self.rt.handle(), shell, cols, rows, repaint(ctx));
+        let id = Uuid::new_v4();
+        self.tabs.push(TerminalTab {
+            id,
+            host_id: Uuid::nil(),
+            reconnect_to: None,
+            os: match std::env::consts::OS {
+                "windows" => OsKind::Windows,
+                "macos" => OsKind::MacOs,
+                _ => OsKind::Linux,
+            },
+            source: HostSource::Manual,
+            title: name.clone(),
+            hostname: name.clone(),
+            port: 22,
+            state: TabConnectionState::Connecting,
+            show_logs: false,
+            logs: vec![format!("Starting {name}...")],
+            terminal: TerminalState::new(cols, rows),
+            transport: SessionTransport::Ssh(session),
+            share_host: None,
+            share_starting: false,
+            search: None,
+            raw_history: Vec::new(),
+            is_guest: false,
+            is_local: true,
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -807,6 +857,7 @@ impl RustmiusApp {
                     search: None,
                     raw_history: Vec::new(),
                     is_guest: true,
+                    is_local: false,
                     guest_room_state: None,
                 });
                 self.active = ActiveTab::Session(id);
@@ -833,6 +884,7 @@ impl RustmiusApp {
             search: None,
             raw_history: Vec::new(),
             is_guest: true,
+            is_local: false,
             guest_room_state: Some(room_state),
         });
         self.active = ActiveTab::Session(id);
@@ -1043,6 +1095,7 @@ impl RustmiusApp {
                 self.command_palette.toggle();
                 let _ = focus_host_search;
             }
+            Shortcut::LocalTerminal => self.open_local_terminal(ctx),
             Shortcut::CloseTab => {
                 if self.settings_modal.open {
                     self.settings_modal.open = false;
@@ -1100,11 +1153,15 @@ impl RustmiusApp {
             SplitWith::Session(other) => other,
             SplitWith::New => {
                 let tab = self.tabs.iter().find(|t| t.id == id);
-                let Some(saved) = tab.and_then(|t| t.reconnect_to.clone()) else {
-                    return;
-                };
-                let current = self.vault.hosts.iter().find(|h| h.id == saved.id);
-                self.connect_host(current.cloned().unwrap_or(saved), ctx);
+                if tab.is_some_and(|t| t.is_local) {
+                    self.open_local_terminal(ctx);
+                } else {
+                    let Some(saved) = tab.and_then(|t| t.reconnect_to.clone()) else {
+                        return;
+                    };
+                    let current = self.vault.hosts.iter().find(|h| h.id == saved.id);
+                    self.connect_host(current.cloned().unwrap_or(saved), ctx);
+                }
                 match self.active {
                     ActiveTab::Session(new) => new,
                     _ => return,
@@ -1130,7 +1187,7 @@ impl RustmiusApp {
             }
             match removed.transport {
                 SessionTransport::Ssh(ssh) => {
-                    if removed.is_guest || removed.state.is_connected() {
+                    if removed.is_guest || removed.is_local || removed.state.is_connected() {
                         let _ = ssh.cmd_tx.send(SshCommand::Close);
                     } else {
                         ssh.abort();
@@ -1163,7 +1220,7 @@ impl RustmiusApp {
                     if tab.is_guest {
                         let _ = ssh.cmd_tx.send(SshCommand::Close);
                         guest_handles.push(ssh.abort_handle);
-                    } else if tab.state.is_connected() {
+                    } else if tab.is_local || tab.state.is_connected() {
                         let _ = ssh.cmd_tx.send(SshCommand::Close);
                     } else {
                         ssh.abort();
@@ -1199,8 +1256,14 @@ impl RustmiusApp {
 
     fn drain_ssh_events(&mut self, ctx: &egui::Context) {
         let mut os_updates = Vec::new();
+        let mut finished = Vec::new();
         for tab in self.tabs.iter_mut() {
             tab.sync_guest_term_size();
+            let category = if tab.is_local {
+                LogCategory::Local
+            } else {
+                LogCategory::Ssh
+            };
             match &mut tab.transport {
                 SessionTransport::Ssh(ssh) => {
                     while let Ok(evt) = ssh.evt_rx.try_recv() {
@@ -1209,15 +1272,13 @@ impl RustmiusApp {
                                 tab.state.on_connected();
                                 let msg = if tab.is_guest {
                                     t!("mp_connected_log").into_owned()
+                                } else if tab.is_local {
+                                    "Local shell started.".to_string()
                                 } else {
                                     "SSH session established.".to_string()
                                 };
-                                self.logs.push(
-                                    LogCategory::Ssh,
-                                    LogLevel::Success,
-                                    &tab.title,
-                                    &msg,
-                                );
+                                self.logs
+                                    .push(category, LogLevel::Success, &tab.title, &msg);
                                 tab.logs.push(msg);
                             }
                             SshEvent::OsDetected(os) => {
@@ -1245,6 +1306,11 @@ impl RustmiusApp {
                                                     .send(SshCommand::Data(reply.into_bytes()));
                                             }
                                         }
+                                        // Windows titles a new console with the shell's path.
+                                        TermEvent::Title(title)
+                                            if tab.is_local
+                                                && title.to_ascii_lowercase().ends_with(".exe") => {
+                                        }
                                         TermEvent::Title(title) => {
                                             tab.title = title;
                                         }
@@ -1258,6 +1324,10 @@ impl RustmiusApp {
                             }
                             SshEvent::ExitStatus(code) => {
                                 tab.logs.push(format!("Process exited with status {code}."));
+                                // `exit` closes the tab. After a failure its text stays readable.
+                                if tab.is_local && code == 0 {
+                                    finished.push(tab.id);
+                                }
                             }
                             SshEvent::Error(err) => {
                                 tab.state.on_disconnected();
@@ -1270,14 +1340,12 @@ impl RustmiusApp {
                                     );
                                 }
                                 tab.logs.push(format!("Error: {err}"));
-                                self.logs.push(
-                                    LogCategory::Ssh,
-                                    LogLevel::Error,
-                                    &tab.title,
-                                    err.clone(),
-                                );
+                                self.logs
+                                    .push(category, LogLevel::Error, &tab.title, err.clone());
                                 let err_label = if tab.is_guest {
                                     t!("mp_error_label")
+                                } else if tab.is_local {
+                                    t!("local_terminal")
                                 } else {
                                     t!("term_ssh_error")
                                 };
@@ -1298,7 +1366,7 @@ impl RustmiusApp {
                                 }
                                 tab.logs.push("Session closed.".to_string());
                                 self.logs.push(
-                                    LogCategory::Ssh,
+                                    category,
                                     LogLevel::Info,
                                     &tab.title,
                                     "Session closed.",
@@ -1404,6 +1472,9 @@ impl RustmiusApp {
                 }
             }
         }
+        for id in finished {
+            self.close_session(id);
+        }
         if !os_updates.is_empty() {
             let mut changed = false;
             for (host_id, os) in os_updates {
@@ -1484,6 +1555,7 @@ impl RustmiusApp {
                 self.persist_vault(Some(ctx));
                 self.ghost_hosts = find_unimported_ssh_hosts(&self.vault);
             }
+            HostGridAction::OpenLocalTerminal => self.open_local_terminal(ctx),
             HostGridAction::OpenSerial => {
                 self.modal = None;
                 self.panel_open = false;
@@ -1697,7 +1769,7 @@ impl eframe::App for RustmiusApp {
                         is_sharing: t.share_host.is_some(),
                         peer_count: t.share_host.as_ref().map_or(0, |h| h.peers().len()),
                         is_connected: t.state.is_connected(),
-                        can_repeat: t.reconnect_to.is_some(),
+                        can_repeat: t.reconnect_to.is_some() || t.is_local,
                     })
                     .collect();
                 let gist_sync = if self.sync_in_progress > 0 {
@@ -2081,7 +2153,7 @@ impl eframe::App for RustmiusApp {
                                 tab.port,
                                 tab.state.is_connected(),
                                 tab.reconnect_to.is_some(),
-                                tab.reconnect_to.is_some() || split.is_some(),
+                                tab.reconnect_to.is_some() || tab.is_local || split.is_some(),
                                 split.is_some(),
                                 pane == id,
                             ) {
@@ -2354,6 +2426,7 @@ impl eframe::App for RustmiusApp {
                 self.active = ActiveTab::Vaults;
                 self.nav = nav;
             }
+            PaletteAction::OpenLocalTerminal => self.open_local_terminal(ctx),
             PaletteAction::OpenSftp => self.active = ActiveTab::Sftp,
             PaletteAction::OpenSettings => self.settings_modal.open = true,
             PaletteAction::None => {}
