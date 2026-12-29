@@ -680,10 +680,9 @@ pub fn resolve_user_path(current: &str, home: Option<&str>, raw: &str, is_local:
     if let Some(rest) = input
         .strip_prefix("~/")
         .or_else(|| input.strip_prefix("~\\"))
+        && let Some(h) = home
     {
-        if let Some(h) = home {
-            return normalize_path(&join_path(h, rest), is_local);
-        }
+        return normalize_path(&join_path(h, rest), is_local);
     }
     if is_windows_path(input) {
         return normalize_path(input, true);
@@ -692,7 +691,10 @@ pub fn resolve_user_path(current: &str, home: Option<&str>, raw: &str, is_local:
         return normalize_path(input, false);
     }
     // Relative path
-    normalize_path(&join_path(current, input), is_local && is_windows_path(current))
+    normalize_path(
+        &join_path(current, input),
+        is_local && is_windows_path(current),
+    )
 }
 
 fn normalize_path(path: &str, windows_style: bool) -> String {
@@ -775,7 +777,10 @@ mod tests {
     #[test]
     fn path_helpers_handle_windows_and_user_input() {
         assert_eq!(join_path(r"C:\Users", "eduar"), r"C:\Users\eduar");
-        assert_eq!(parent_path(r"C:\Users\eduar"), Some(r"C:\Users".to_string()));
+        assert_eq!(
+            parent_path(r"C:\Users\eduar"),
+            Some(r"C:\Users".to_string())
+        );
         assert_eq!(parent_path(r"C:\Users"), Some(r"C:\".to_string()));
         assert_eq!(parent_path(r"C:\"), None);
 
@@ -801,11 +806,21 @@ mod tests {
             "/mnt/storage/HVTM/ep04"
         );
         assert_eq!(
-            resolve_user_path("/mnt/storage", Some("/home/pi"), "  \"/etc/nginx\"  ", false),
+            resolve_user_path(
+                "/mnt/storage",
+                Some("/home/pi"),
+                "  \"/etc/nginx\"  ",
+                false
+            ),
             "/etc/nginx"
         );
         assert_eq!(
-            resolve_user_path(r"C:\Users\eduar", Some(r"C:\Users\eduar"), r"D:\Games\..", true),
+            resolve_user_path(
+                r"C:\Users\eduar",
+                Some(r"C:\Users\eduar"),
+                r"D:\Games\..",
+                true
+            ),
             r"D:\"
         );
     }

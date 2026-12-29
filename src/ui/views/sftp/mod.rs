@@ -74,10 +74,7 @@ pub fn render_sftp_view(
     }
 
     // Resizable center divider (6px hit area, 1px line; double-click resets to 50%)
-    let div_hit = Rect::from_min_size(
-        pos2(divider_x - 3.0, total.top()),
-        vec2(7.0, panes_h),
-    );
+    let div_hit = Rect::from_min_size(pos2(divider_x - 3.0, total.top()), vec2(7.0, panes_h));
     let div_resp = ui
         .interact(
             div_hit,
@@ -85,10 +82,11 @@ pub fn render_sftp_view(
             Sense::click_and_drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    if div_resp.dragged() && total.width() > 360.0 {
-        if let Some(pos) = ui.ctx().pointer_latest_pos() {
-            ui_state.split_ratio = ((pos.x - total.left()) / total.width()).clamp(0.22, 0.78);
-        }
+    if div_resp.dragged()
+        && total.width() > 360.0
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        ui_state.split_ratio = ((pos.x - total.left()) / total.width()).clamp(0.22, 0.78);
     }
     if div_resp.double_clicked() {
         ui_state.split_ratio = 0.5;
@@ -418,7 +416,9 @@ fn render_pane(
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
                 PanelAction::Refresh => SftpViewAction::Refresh(side),
                 PanelAction::Preview(entry) => SftpViewAction::Preview { side, entry },
-                PanelAction::OpenTextEditor(entry) => SftpViewAction::OpenTextEditor { side, entry },
+                PanelAction::OpenTextEditor(entry) => {
+                    SftpViewAction::OpenTextEditor { side, entry }
+                }
                 PanelAction::OpenTerminal => SftpViewAction::OpenTerminal(side),
                 PanelAction::TransferSelected(entries) => SftpViewAction::CopyToTarget {
                     from: side,
@@ -451,7 +451,9 @@ fn render_pane(
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
                 PanelAction::Refresh => SftpViewAction::Refresh(side),
                 PanelAction::Preview(entry) => SftpViewAction::Preview { side, entry },
-                PanelAction::OpenTextEditor(entry) => SftpViewAction::OpenTextEditor { side, entry },
+                PanelAction::OpenTextEditor(entry) => {
+                    SftpViewAction::OpenTextEditor { side, entry }
+                }
                 PanelAction::OpenTerminal => SftpViewAction::OpenTerminal(side),
                 PanelAction::TransferSelected(entries) => SftpViewAction::CopyToTarget {
                     from: side,
@@ -706,9 +708,7 @@ fn handle_sftp_shortcuts(
         panel.selected = names.first().cloned();
         return None;
     }
-    if f2
-        && let Some(entry) = panel.single_selected_entry()
-    {
+    if f2 && let Some(entry) = panel.single_selected_entry() {
         ui_state.dialog = Some(SftpDialog::Rename {
             side,
             old_path: join_path(&panel.path, &entry.name),
@@ -818,17 +818,16 @@ fn render_os_file_drop(
     None
 }
 
-fn render_transfer_queue_popover(
-    ctx: &egui::Context,
-    bar_rect: Rect,
-    ui_state: &mut SftpUiState,
-) {
+fn render_transfer_queue_popover(ctx: &egui::Context, bar_rect: Rect, ui_state: &mut SftpUiState) {
     let w = 420.0_f32.min(bar_rect.width() - 24.0).max(260.0);
     let row_h = 36.0;
     let visible = ui_state.transfers.len().min(6);
     let h = 34.0 + visible as f32 * row_h + 8.0;
     let rect = Rect::from_min_size(
-        pos2(bar_rect.right() - w - 12.0, (bar_rect.top() - h - 6.0).max(8.0)),
+        pos2(
+            bar_rect.right() - w - 12.0,
+            (bar_rect.top() - h - 6.0).max(8.0),
+        ),
         vec2(w, h),
     );
     let mut cancelled: Vec<u64> = Vec::new();
@@ -857,7 +856,10 @@ fn render_transfer_queue_popover(
                 theme::text_primary(),
             );
             p.line_segment(
-                [pos2(r.left(), r.top() + 34.0), pos2(r.right(), r.top() + 34.0)],
+                [
+                    pos2(r.left(), r.top() + 34.0),
+                    pos2(r.right(), r.top() + 34.0),
+                ],
                 Stroke::new(1.0, theme::separator()),
             );
 

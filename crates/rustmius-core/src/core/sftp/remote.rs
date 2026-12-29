@@ -473,10 +473,7 @@ async fn run_sftp(
                 .map_err(|e| format!("{e:#}"));
                 let ok = res.is_ok();
                 let _ = evt_tx
-                    .send(SftpEvent::TextSaved {
-                        path,
-                        result: res,
-                    })
+                    .send(SftpEvent::TextSaved { path, result: res })
                     .await;
                 if ok {
                     send_remote_listing(

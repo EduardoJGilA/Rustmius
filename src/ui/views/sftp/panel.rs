@@ -514,7 +514,10 @@ pub(super) fn render_file_panel(
 
     let path_area = Rect::from_min_max(
         pos2(fwd_rect.right() + 8.0, nav_rect.top() + 5.0),
-        pos2((tool_right - 6.0).max(fwd_rect.right() + 24.0), nav_rect.bottom() - 5.0),
+        pos2(
+            (tool_right - 6.0).max(fwd_rect.right() + 24.0),
+            nav_rect.bottom() - 5.0,
+        ),
     );
 
     if state.editing_path {
@@ -540,12 +543,12 @@ pub(super) fn render_file_panel(
         if state.path_focus_requested {
             out.response.request_focus();
             let len = state.path_draft.chars().count();
-            out.state.cursor.set_char_range(Some(
-                egui::text::CCursorRange::two(
+            out.state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
                     egui::text::CCursor::new(0),
                     egui::text::CCursor::new(len),
-                ),
-            ));
+                )));
             out.state.store(ui.ctx(), out.response.id);
             state.path_focus_requested = false;
         }
@@ -582,8 +585,8 @@ pub(super) fn render_file_panel(
         let sep_w = 14.0;
         let ellipsis_w = 26.0;
         let mut start_idx = 0usize;
-        let total_w: f32 = seg_widths.iter().sum::<f32>()
-            + sep_w * (segments.len().saturating_sub(1)) as f32;
+        let total_w: f32 =
+            seg_widths.iter().sum::<f32>() + sep_w * (segments.len().saturating_sub(1)) as f32;
         if total_w > avail_w && segments.len() > 1 {
             let mut used = ellipsis_w + sep_w;
             start_idx = segments.len() - 1;
@@ -691,10 +694,8 @@ pub(super) fn render_file_panel(
         // Clicking the empty space to the right of breadcrumbs switches to path edit mode
         // (just like Windows Explorer / Termius / Nautilus).
         if bx + 8.0 < max_bx {
-            let empty_rect = Rect::from_min_max(
-                pos2(bx, path_area.top()),
-                pos2(max_bx, path_area.bottom()),
-            );
+            let empty_rect =
+                Rect::from_min_max(pos2(bx, path_area.top()), pos2(max_bx, path_area.bottom()));
             let empty_resp = ui
                 .interact(empty_rect, panel_id.with("path_empty"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::Text)
