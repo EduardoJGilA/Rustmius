@@ -132,6 +132,11 @@ impl HostModalState {
                 .parse::<u8>()
                 .ok()
                 .filter(|&s| (8..=32).contains(&s)),
+            sftp_bookmarks: self
+                .editing_id
+                .and_then(|id| vault.hosts.iter().find(|h| h.id == id))
+                .map(|h| h.sftp_bookmarks.clone())
+                .unwrap_or_default(),
             updated_at: Utc::now(),
         }
     }

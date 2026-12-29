@@ -1,9 +1,9 @@
 //! Single file-browser panel (header, breadcrumbs, sortable columns, scrollable file list).
 
-use super::state::can_preview;
 use super::state::{
-    FOLDER_BLUE, PaneSide, PanelState, SftpActionsMenu, SftpContextMenu, SftpDialog, SftpDragState,
-    SftpUiState, breadcrumb_segments, join_path, parent_path,
+    FOLDER_BLUE, PaneSide, PanelState, SftpActionsMenu, SftpBookmarksMenu, SftpContextMenu,
+    SftpDialog, SftpDragState, SftpUiState, breadcrumb_segments, can_edit_text, can_preview,
+    join_path, parent_path, resolve_user_path,
 };
 use crate::core::sftp::{FileEntry, SortColumn, entry_kind, format_modified, format_size};
 use crate::i18n::Language;
@@ -25,6 +25,7 @@ pub(super) enum PanelAction {
     Navigate(String),
     Refresh,
     Preview(FileEntry),
+    OpenTextEditor(FileEntry),
     OpenTerminal,
     TransferSelected(Vec<FileEntry>),
 }
@@ -38,11 +39,18 @@ pub(super) fn render_file_panel(
     state: &mut PanelState,
     side: PaneSide,
     other_browsable: bool,
+    bookmarks: &[String],
     ui_state: &mut SftpUiState,
     _lang: Language,
 ) -> PanelAction {
     let mut action = PanelAction::None;
     let rect = ui.max_rect();
+    if ui.rect_contains_pointer(rect)
+        && ui.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+    {
+        ui_state.active_side = side;
+    }
+    let is_local = matches!(badge, PanelBadge::Local);
     let painter = ui.painter();
 
     // 1. Top header bar (48px)
@@ -267,7 +275,7 @@ pub(super) fn render_file_panel(
     let mut tool_right = nav_rect.right() - 10.0;
     let tool_cy = nav_rect.center().y;
     let mut quick_tool =
-        |id_tag: &str, glyph: &str, tip: &str, active: bool, enabled: bool| -> bool {
+        |id_tag: &str, glyph: &str, tip: &str, active: bool, enabled: bool| -> (bool, Rect) {
             tool_right -= 26.0;
             let btn = Rect::from_center_size(pos2(tool_right + 13.0, tool_cy), vec2(24.0, 24.0));
             let resp = ui.interact(
@@ -309,7 +317,7 @@ pub(super) fn render_file_panel(
                 IconStyle::Regular,
             );
             tool_right -= 2.0;
-            enabled && resp.clicked()
+            (enabled && resp.clicked(), btn)
         };
 
     if quick_tool(
@@ -318,7 +326,9 @@ pub(super) fn render_file_panel(
         &t!("sftp_btn_refresh"),
         false,
         true,
-    ) {
+    )
+    .0
+    {
         action = PanelAction::Refresh;
     }
     if quick_tool(
@@ -331,7 +341,9 @@ pub(super) fn render_file_panel(
         &t!("sftp_btn_hidden"),
         state.show_hidden,
         true,
-    ) {
+    )
+    .0
+    {
         state.show_hidden = !state.show_hidden;
     }
     if quick_tool(
@@ -340,7 +352,9 @@ pub(super) fn render_file_panel(
         &t!("sftp_btn_new_folder"),
         false,
         true,
-    ) {
+    )
+    .0
+    {
         ui_state.dialog = Some(SftpDialog::NewFolder {
             side,
             parent_path: state.path.clone(),
@@ -355,8 +369,71 @@ pub(super) fn render_file_panel(
         &t!("sftp_btn_transfer"),
         can_transfer,
         can_transfer,
-    ) {
+    )
+    .0
+    {
         action = PanelAction::TransferSelected(selected_for_xfer);
+    }
+
+    let now_secs = ui.input(|i| i.time);
+    let copied_active = state.path_copied_until.is_some_and(|t| now_secs < t);
+    if quick_tool(
+        "q_copy_path",
+        if copied_active {
+            regular::CHECK
+        } else {
+            regular::COPY
+        },
+        &t!("sftp_btn_copy_path"),
+        copied_active,
+        true,
+    )
+    .0
+    {
+        ui.ctx().copy_text(state.path.clone());
+        state.path_copied_until = Some(now_secs + 1.4);
+    }
+
+    let is_bookmarked = bookmarks.iter().any(|b| b == &state.path);
+    let bookmarks_open = ui_state
+        .bookmarks_menu
+        .as_ref()
+        .is_some_and(|m| m.side == side);
+    let (bm_clicked, bm_rect) = quick_tool(
+        "q_bookmarks",
+        regular::TAG,
+        &t!("sftp_btn_bookmarks"),
+        is_bookmarked || bookmarks_open,
+        true,
+    );
+    if bm_clicked {
+        if bookmarks_open {
+            ui_state.bookmarks_menu = None;
+        } else {
+            ui_state.context_menu = None;
+            ui_state.actions_menu = None;
+            ui_state.bookmarks_menu = Some(SftpBookmarksMenu {
+                side,
+                anchor: bm_rect,
+                just_opened: true,
+            });
+        }
+    }
+
+    if quick_tool(
+        "q_edit_path",
+        regular::PENCIL_SIMPLE,
+        &t!("sftp_btn_edit_path"),
+        state.editing_path,
+        true,
+    )
+    .0
+    {
+        if state.editing_path {
+            state.cancel_path_edit();
+        } else {
+            state.begin_path_edit();
+        }
     }
 
     let back_rect = Rect::from_min_size(
@@ -435,15 +512,120 @@ pub(super) fn render_file_panel(
         action = PanelAction::Navigate(target);
     }
 
-    let segments = breadcrumb_segments(&state.path);
-    let mut bx = fwd_rect.right() + 10.0;
-    let by = nav_rect.center().y;
-    let max_bx = (tool_right - 8.0).max(bx);
-    for (idx, (label, seg_path)) in segments.iter().enumerate() {
-        if bx >= max_bx {
-            break;
+    let path_area = Rect::from_min_max(
+        pos2(fwd_rect.right() + 8.0, nav_rect.top() + 5.0),
+        pos2((tool_right - 6.0).max(fwd_rect.right() + 24.0), nav_rect.bottom() - 5.0),
+    );
+
+    if state.editing_path {
+        painter.rect_filled(path_area, CornerRadius::same(6), theme::shade(14));
+        painter.rect_stroke(
+            path_area,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme::accent()),
+            egui::StrokeKind::Inside,
+        );
+        let input_rect = Rect::from_min_max(
+            pos2(path_area.left() + 8.0, path_area.top() + 2.0),
+            pos2(path_area.right() - 8.0, path_area.bottom() - 2.0),
+        );
+        let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
+        let mut out = egui::TextEdit::singleline(&mut state.path_draft)
+            .id(panel_id.with("path_input"))
+            .frame(egui::Frame::NONE)
+            .font(theme::regular(12.5))
+            .hint_text(&*t!("sftp_path_placeholder"))
+            .desired_width(input_rect.width())
+            .show(&mut input_ui);
+        if state.path_focus_requested {
+            out.response.request_focus();
+            let len = state.path_draft.chars().count();
+            out.state.cursor.set_char_range(Some(
+                egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(len),
+                ),
+            ));
+            out.state.store(ui.ctx(), out.response.id);
+            state.path_focus_requested = false;
         }
-        if idx > 0 {
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if enter {
+            let resolved = resolve_user_path(
+                &state.path,
+                state.home_dir.as_deref(),
+                &state.path_draft,
+                is_local,
+            );
+            state.navigate(resolved.clone());
+            action = PanelAction::Navigate(resolved);
+        } else if esc || (out.response.lost_focus() && !enter) {
+            state.cancel_path_edit();
+        }
+    } else {
+        let segments = breadcrumb_segments(&state.path);
+        let avail_w = (path_area.width() - 4.0).max(20.0);
+        // Measure each segment width and drop leading ones when the path is too deep.
+        let seg_widths: Vec<f32> = segments
+            .iter()
+            .map(|(label, _)| {
+                let g = painter.layout_no_wrap(
+                    label.clone(),
+                    theme::regular(12.5),
+                    theme::text_primary(),
+                );
+                18.0 + g.size().x + 8.0
+            })
+            .collect();
+
+        let sep_w = 14.0;
+        let ellipsis_w = 26.0;
+        let mut start_idx = 0usize;
+        let total_w: f32 = seg_widths.iter().sum::<f32>()
+            + sep_w * (segments.len().saturating_sub(1)) as f32;
+        if total_w > avail_w && segments.len() > 1 {
+            let mut used = ellipsis_w + sep_w;
+            start_idx = segments.len() - 1;
+            for i in (0..segments.len()).rev() {
+                let add = seg_widths[i] + if i + 1 < segments.len() { sep_w } else { 0.0 };
+                if used + add <= avail_w || i == segments.len() - 1 {
+                    used += add;
+                    start_idx = i;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut bx = path_area.left() + 2.0;
+        let by = nav_rect.center().y;
+        let max_bx = path_area.right();
+
+        if start_idx > 0 {
+            let ell_rect = Rect::from_min_size(pos2(bx, by - 12.0), vec2(ellipsis_w, 24.0));
+            let ell_resp = ui
+                .interact(ell_rect, panel_id.with("crumb_ellipsis"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(&*t!("sftp_btn_edit_path"));
+            if ell_resp.hovered() {
+                painter.rect_filled(ell_rect, CornerRadius::same(5), theme::shade(14));
+            }
+            painter.text(
+                ell_rect.center(),
+                Align2::CENTER_CENTER,
+                "...",
+                theme::medium(12.5),
+                theme::text_muted(),
+            );
+            if ell_resp.clicked() {
+                let jump = segments[start_idx - 1].1.clone();
+                if jump != state.path {
+                    state.navigate(jump.clone());
+                    action = PanelAction::Navigate(jump);
+                }
+            }
+            bx += ellipsis_w + 2.0;
             icons::paint_rotated(
                 painter,
                 pos2(bx + 4.0, by),
@@ -455,42 +637,79 @@ pub(super) fn render_file_panel(
             );
             bx += 12.0;
         }
-        let text_galley =
-            painter.layout_no_wrap(label.clone(), theme::regular(12.5), theme::text_primary());
-        let seg_w = (18.0 + text_galley.size().x + 8.0).min((max_bx - bx).max(0.0));
-        if seg_w < 20.0 {
-            break;
+
+        for (offset, (label, seg_path)) in segments[start_idx..].iter().enumerate() {
+            let idx = start_idx + offset;
+            if bx >= max_bx {
+                break;
+            }
+            if offset > 0 {
+                icons::paint_rotated(
+                    painter,
+                    pos2(bx + 4.0, by),
+                    bold::CARET_DOWN,
+                    10.0,
+                    theme::text_muted(),
+                    IconStyle::Bold,
+                    -std::f32::consts::FRAC_PI_2,
+                );
+                bx += 12.0;
+            }
+            let seg_w = seg_widths[idx].min((max_bx - bx).max(0.0));
+            if seg_w < 20.0 {
+                break;
+            }
+            let seg_rect = Rect::from_min_size(pos2(bx, by - 12.0), vec2(seg_w, 24.0));
+            let seg_resp = ui
+                .interact(seg_rect, panel_id.with(("crumb", idx)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if seg_resp.hovered() {
+                painter.rect_filled(seg_rect, CornerRadius::same(5), theme::shade(14));
+            }
+            icons::paint(
+                painter,
+                pos2(seg_rect.left() + 10.0, by),
+                fill::FOLDER_SIMPLE,
+                14.0,
+                FOLDER_BLUE,
+                IconStyle::Fill,
+            );
+            painter.with_clip_rect(seg_rect).text(
+                pos2(seg_rect.left() + 20.0, by),
+                Align2::LEFT_CENTER,
+                label,
+                theme::regular(12.5),
+                theme::text_primary(),
+            );
+            if seg_resp.clicked() && *seg_path != state.path {
+                state.navigate(seg_path.clone());
+                action = PanelAction::Navigate(seg_path.clone());
+            }
+            bx += seg_w + 2.0;
         }
-        let seg_rect = Rect::from_min_size(pos2(bx, by - 12.0), vec2(seg_w, 24.0));
-        let seg_resp = ui
-            .interact(seg_rect, panel_id.with(("crumb", idx)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if seg_resp.hovered() {
-            painter.rect_filled(seg_rect, CornerRadius::same(5), theme::shade(14));
+
+        // Clicking the empty space to the right of breadcrumbs switches to path edit mode
+        // (just like Windows Explorer / Termius / Nautilus).
+        if bx + 8.0 < max_bx {
+            let empty_rect = Rect::from_min_max(
+                pos2(bx, path_area.top()),
+                pos2(max_bx, path_area.bottom()),
+            );
+            let empty_resp = ui
+                .interact(empty_rect, panel_id.with("path_empty"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::Text)
+                .on_hover_text(&*t!("sftp_btn_edit_path"));
+            if empty_resp.hovered() {
+                painter.rect_filled(empty_rect, CornerRadius::same(5), theme::shade(8));
+            }
+            if empty_resp.clicked() {
+                state.begin_path_edit();
+            }
         }
-        icons::paint(
-            painter,
-            pos2(seg_rect.left() + 10.0, by),
-            fill::FOLDER_SIMPLE,
-            14.0,
-            FOLDER_BLUE,
-            IconStyle::Fill,
-        );
-        painter.text(
-            pos2(seg_rect.left() + 20.0, by),
-            Align2::LEFT_CENTER,
-            label,
-            theme::regular(12.5),
-            theme::text_primary(),
-        );
-        if seg_resp.clicked() && *seg_path != state.path {
-            state.navigate(seg_path.clone());
-            action = PanelAction::Navigate(seg_path.clone());
-        }
-        bx += seg_w + 2.0;
     }
 
     // 3. Sortable table column headers (30px)
+    let painter = ui.painter();
     let cols_rect = Rect::from_min_size(
         pos2(rect.left(), nav_rect.bottom()),
         vec2(rect.width(), 30.0),
@@ -807,9 +1026,10 @@ pub(super) fn render_file_panel(
                 }
                 if entry.is_dir && resp.double_clicked() {
                     double_clicked_dir = Some(entry.name.clone());
-                }
-                if can_preview(entry) && resp.double_clicked() {
+                } else if can_preview(entry) && resp.double_clicked() {
                     action = PanelAction::Preview(entry.clone());
+                } else if can_edit_text(entry) && resp.double_clicked() {
+                    action = PanelAction::OpenTextEditor(entry.clone());
                 }
             }
 

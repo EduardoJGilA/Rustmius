@@ -236,6 +236,7 @@ pub fn merge_vaults(local: &Vault, remote: &Vault) -> Vault {
             (s.id, s.updated_at)
         }),
         deleted_snippets,
+        local_sftp_bookmarks: local.local_sftp_bookmarks.clone(),
         unknown: {
             // This version cannot merge them, so the copy already synced wins.
             let mut unknown = local.unknown.clone();
