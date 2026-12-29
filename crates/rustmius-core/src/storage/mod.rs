@@ -172,6 +172,8 @@ pub struct Vault {
     pub deleted_snippets: HashMap<Uuid, DateTime<Utc>>,
     #[serde(default)]
     pub local_sftp_bookmarks: Vec<String>,
+    #[serde(default)]
+    pub command_history: Vec<String>,
     /// Fields written by newer versions, kept so that syncing does not erase them.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
@@ -218,6 +220,25 @@ impl Vault {
         names.sort_by_key(|n| n.to_lowercase());
         names.dedup_by_key(|n| n.to_lowercase());
         names
+    }
+
+    /// Records a submitted terminal command in most-recent-first order.
+    /// Skips blank/1-char inputs and commands prefixed with whitespace (bash `ignorespace`).
+    pub fn record_command(&mut self, raw: &str) -> bool {
+        if raw.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let cmd = raw.trim();
+        if cmd.len() < 2 || cmd.len() > 2048 {
+            return false;
+        }
+        if self.command_history.first().map(String::as_str) == Some(cmd) {
+            return false;
+        }
+        self.command_history.retain(|c| c != cmd);
+        self.command_history.insert(0, cmd.to_string());
+        self.command_history.truncate(200);
+        true
     }
 }
 

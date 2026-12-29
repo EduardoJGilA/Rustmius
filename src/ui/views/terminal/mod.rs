@@ -1,5 +1,6 @@
 pub mod attach;
 pub mod bar;
+pub mod history_popover;
 pub mod search;
 pub mod snippets_popover;
 
@@ -126,6 +127,8 @@ pub fn render_terminal(
     ui: &mut Ui,
     terminal: &mut TerminalState,
     cmd_tx: &UnboundedSender<SshCommand>,
+    cmd_tracker: &mut history_popover::CommandLineTracker,
+    submitted_cmds: &mut Vec<String>,
     term_theme: &TermTheme,
     font_size: f32,
     copy_on_select: bool,
@@ -577,12 +580,14 @@ pub fn render_terminal(
                 }
                 Event::Copy if has_focus => {
                     if !read_only {
+                        cmd_tracker.on_cancel();
                         let _ = cmd_tx.send(SshCommand::Data(vec![0x03]));
                     }
                     link_state.popover_open = false;
                 }
                 Event::Cut if has_focus => {
                     if !read_only {
+                        cmd_tracker.on_cancel();
                         let _ = cmd_tx.send(SshCommand::Data(vec![0x18]));
                     }
                     link_state.popover_open = false;
@@ -593,6 +598,7 @@ pub fn render_terminal(
                 }
                 Event::Paste(text) if has_focus => {
                     if !read_only {
+                        submitted_cmds.extend(cmd_tracker.on_paste(&text));
                         let bytes = paste_bytes(&text, terminal.is_bracketed_paste());
                         let _ = cmd_tx.send(SshCommand::Data(bytes));
                     }
@@ -600,6 +606,9 @@ pub fn render_terminal(
                 }
                 Event::Text(text) if has_focus => {
                     if !read_only {
+                        if !alt_down && !ctrl_down {
+                            cmd_tracker.on_text(&text);
+                        }
                         let bytes = if alt_down && !ctrl_down {
                             let mut v = Vec::with_capacity(1 + text.len());
                             v.push(0x1b);
@@ -641,6 +650,9 @@ pub fn render_terminal(
                         if modifiers.ctrl
                             && let Some(byte) = ctrl_key_byte(key)
                         {
+                            if matches!(byte, 0x03 | 0x04 | 0x15 | 0x17) {
+                                cmd_tracker.on_cancel();
+                            }
                             let bytes = if modifiers.alt {
                                 vec![0x1b, byte]
                             } else {
@@ -653,6 +665,22 @@ pub fn render_terminal(
                         if let Some(seq) =
                             encode_key_event(key, modifiers, terminal.is_app_cursor())
                         {
+                            match key {
+                                Key::Enter => {
+                                    if let Some(cmd) = cmd_tracker.take_submitted() {
+                                        submitted_cmds.push(cmd);
+                                    }
+                                }
+                                Key::Backspace => cmd_tracker.on_backspace(),
+                                Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight
+                                | Key::Tab
+                                | Key::Home
+                                | Key::End => cmd_tracker.on_line_edit_escape(),
+                                _ => {}
+                            }
                             let _ = cmd_tx.send(SshCommand::Data(seq));
                             link_state.popover_open = false;
                         }

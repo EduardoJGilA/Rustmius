@@ -11,6 +11,8 @@ pub(super) enum Shortcut {
     CloseTab,
     /// Open the search box of the terminal.
     FindText,
+    /// Open the command history popover of the active terminal.
+    History,
     /// Show another session beside this one, or stop doing so.
     Split,
     /// Position in the title bar, starting at 0.
@@ -41,6 +43,9 @@ fn letter_modifiers() -> Modifiers {
 fn shortcut_for(key: Key, modifiers: Modifiers) -> Option<Shortcut> {
     if modifiers.alt {
         return None;
+    }
+    if modifiers.matches_logically(Modifiers::COMMAND | Modifiers::SHIFT) && key == Key::H {
+        return Some(Shortcut::History);
     }
     if modifiers.matches_logically(letter_modifiers()) {
         match key {

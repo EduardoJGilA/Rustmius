@@ -237,6 +237,16 @@ pub fn merge_vaults(local: &Vault, remote: &Vault) -> Vault {
         }),
         deleted_snippets,
         local_sftp_bookmarks: local.local_sftp_bookmarks.clone(),
+        command_history: {
+            let mut merged = local.command_history.clone();
+            for cmd in &remote.command_history {
+                if !merged.contains(cmd) {
+                    merged.push(cmd.clone());
+                }
+            }
+            merged.truncate(200);
+            merged
+        },
         unknown: {
             // This version cannot merge them, so the copy already synced wins.
             let mut unknown = local.unknown.clone();
