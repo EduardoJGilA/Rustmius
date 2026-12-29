@@ -14,6 +14,7 @@ pub enum TermBarAction {
     None,
     OpenSftp,
     ToggleMonitor,
+    OpenHistory,
     OpenSnippets,
     ToggleFind,
     ToggleSplit,
@@ -195,6 +196,21 @@ pub fn render_terminal_bar(
         )
     {
         action = TermBarAction::OpenSnippets;
+    }
+
+    if connected
+        && bar_button(
+            ui,
+            ui.scope_id().with((tab_id, "tbar_hist")),
+            &mut right_x,
+            cy,
+            regular::CLOCK,
+            &t!("term_bar_history"),
+            muted,
+            None,
+        )
+    {
+        action = TermBarAction::OpenHistory;
     }
 
     if can_sftp

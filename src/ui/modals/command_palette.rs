@@ -35,6 +35,7 @@ pub enum PaletteAction {
     ConnectHost(Host),
     OpenHostSftp(Host),
     InsertSnippet(Uuid),
+    InsertHistory(String),
     ToggleForward(Uuid),
     Navigate(NavSection),
     OpenSftp,
@@ -45,6 +46,7 @@ pub enum PaletteAction {
 enum EntryKind {
     Host(Box<Host>),
     Snippet(Uuid),
+    History(String),
     Forward(Uuid),
     Nav(NavSection),
     Sftp,
@@ -122,6 +124,23 @@ pub fn render_command_palette(
                     subtitle: snip.command.replace('\n', " ↵ "),
                     kind: EntryKind::Snippet(snip.id),
                 });
+            }
+        }
+        let mut hist_added = 0usize;
+        for cmd in &vault.command_history {
+            if q.is_empty() || cmd.to_ascii_lowercase().contains(&q) {
+                entries.push(PaletteEntry {
+                    glyph: regular::CLOCK,
+                    badge: "HIST",
+                    badge_color: theme::DARK_ACCENT,
+                    title: cmd.clone(),
+                    subtitle: t!("term_bar_history").into_owned(),
+                    kind: EntryKind::History(cmd.clone()),
+                });
+                hist_added += 1;
+                if hist_added >= 15 {
+                    break;
+                }
             }
         }
     }
@@ -406,6 +425,7 @@ pub fn render_command_palette(
             EntryKind::Host(h) if trigger_sftp => PaletteAction::OpenHostSftp(*h),
             EntryKind::Host(h) => PaletteAction::ConnectHost(*h),
             EntryKind::Snippet(id) => PaletteAction::InsertSnippet(id),
+            EntryKind::History(cmd) => PaletteAction::InsertHistory(cmd),
             EntryKind::Forward(id) => PaletteAction::ToggleForward(id),
             EntryKind::Nav(nav) => PaletteAction::Navigate(nav),
             EntryKind::Sftp => PaletteAction::OpenSftp,
