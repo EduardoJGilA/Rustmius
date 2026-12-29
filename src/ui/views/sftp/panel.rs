@@ -1,5 +1,6 @@
 //! Single file-browser panel (header, breadcrumbs, sortable columns, scrollable file list).
 
+use super::state::can_preview;
 use super::state::{
     FOLDER_BLUE, PaneSide, PanelState, SftpActionsMenu, SftpContextMenu, SftpDialog, SftpDragState,
     SftpUiState, breadcrumb_segments, join_path, parent_path,
@@ -23,6 +24,7 @@ pub(super) enum PanelAction {
     None,
     Navigate(String),
     Refresh,
+    Preview(FileEntry),
     OpenTerminal,
     TransferSelected(Vec<FileEntry>),
 }
@@ -806,9 +808,13 @@ pub(super) fn render_file_panel(
                 if entry.is_dir && resp.double_clicked() {
                     double_clicked_dir = Some(entry.name.clone());
                 }
+                if can_preview(entry) && resp.double_clicked() {
+                    action = PanelAction::Preview(entry.clone());
+                }
             }
 
             let no_overlay = ui_state.dialog.is_none()
+                && ui_state.preview.is_none()
                 && ui_state.context_menu.is_none()
                 && ui_state.actions_menu.is_none();
 

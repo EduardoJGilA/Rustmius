@@ -1605,7 +1605,7 @@ async fn run_guest_loop<R, W>(
                         }
                     }
                     // Host is authoritative for PTY dimensions; never send guest Resize upstream.
-                    Some(SshCommand::Resize { .. }) => continue,
+                    Some(SshCommand::Resize { .. } | SshCommand::Attach(_)) => continue,
                     Some(SshCommand::Close) | None => {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(300),

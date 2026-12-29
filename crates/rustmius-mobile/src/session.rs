@@ -98,7 +98,7 @@ impl Inner {
                     self.pending = Pending::from_event(event).ok();
                 }
                 SshEvent::OsDetected(os) => (self.save_os)(os),
-                SshEvent::ExitStatus(_) => {}
+                SshEvent::ExitStatus(_) | SshEvent::Attach(_) => {}
             }
         }
     }

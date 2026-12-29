@@ -1,6 +1,7 @@
 //! Remote SFTP session runner, directory listing, and recursive transfers.
 
 use super::local::local_delete;
+use super::media;
 use super::{FileEntry, format_perms, parse_id_name_map};
 use crate::core::ssh::{
     SshEvent, connect_authenticated, detect_remote_os, should_detect_remote_os,
@@ -15,6 +16,7 @@ use russh_sftp::client::SftpSession;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -75,6 +77,10 @@ pub enum SftpCommand {
         remote_path: String,
         temp_path: PathBuf,
     },
+    /// Reads a small file into memory.
+    Preview(String),
+    /// Lets this computer's browser play a file, given its MIME type, without downloading it all.
+    Stream(String, &'static str),
     Close,
 }
 
@@ -98,6 +104,11 @@ pub enum SftpEvent {
         is_dir: bool,
     },
     OpenLocalFile(PathBuf),
+    Preview {
+        path: String,
+        content: Result<Vec<u8>, String>,
+    },
+    OpenUrl(String),
     TransferProgress {
         id: u64,
         file_name: String,
@@ -214,6 +225,10 @@ async fn run_sftp(
         .await
         .map_err(|_| anyhow::anyhow!("Timed out initializing SFTP session"))?
         .map_err(|e| anyhow::anyhow!("SFTP initialization failed: {e}"))?;
+
+    let sftp = Arc::new(sftp);
+    // Previews run beside other commands, and stop when the connection does.
+    let mut previews = tokio::task::JoinSet::new();
 
     let _ = evt_tx.send(SftpEvent::Ssh(SshEvent::Connected)).await;
     ctx.request_repaint();
@@ -419,6 +434,26 @@ async fn run_sftp(
                 } else {
                     let _ = evt_tx.send(SftpEvent::OpenLocalFile(temp_path)).await;
                 }
+                ctx.request_repaint();
+            }
+            SftpCommand::Preview(path) => {
+                let (sftp, evt_tx, ctx) = (sftp.clone(), evt_tx.clone(), ctx.clone());
+                previews.spawn(async move {
+                    let content = media::read_preview(&sftp, &path).await;
+                    let content = content.map_err(|e| format!("{e:#}"));
+                    let _ = evt_tx.send(SftpEvent::Preview { path, content }).await;
+                    ctx.request_repaint();
+                });
+            }
+            SftpCommand::Stream(path, mime) => {
+                let event = match media::serve(sftp.clone(), path, mime).await {
+                    Ok((url, server)) => {
+                        previews.spawn(server);
+                        SftpEvent::OpenUrl(url)
+                    }
+                    Err(e) => SftpEvent::OpError(format!("{e:#}")),
+                };
+                let _ = evt_tx.send(event).await;
                 ctx.request_repaint();
             }
             SftpCommand::Close => {

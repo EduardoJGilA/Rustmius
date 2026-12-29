@@ -154,6 +154,8 @@ impl Inner {
                     name: target_name,
                 });
             }
+            // Only answers to commands this app does not send.
+            SftpEvent::Preview { .. } | SftpEvent::OpenUrl(_) => {}
             SftpEvent::OpError(e) => {
                 self.transfer_over();
                 self.discard_download();

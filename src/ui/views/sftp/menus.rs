@@ -1,5 +1,6 @@
 //! Context menu and Actions dropdown popovers for SFTP panels.
 
+use super::state::can_preview;
 use super::state::{
     DeleteItem, PaneSide, PanelState, SftpDialog, SftpUiState, SftpViewAction, join_path,
     parse_perms_mode,
@@ -124,7 +125,7 @@ pub(super) fn render_actions_menu(
     let has_single = single_entry.is_some();
     let can_open = single_entry.as_ref().is_some_and(|e| e.is_dir);
 
-    let menu_h = 11.0 * ITEM_H + 12.0;
+    let menu_h = 12.0 * ITEM_H + 12.0;
     let screen = ctx.content_rect();
     let x = (menu.anchor.right() - MENU_W)
         .min(screen.right() - MENU_W - 8.0)
@@ -158,6 +159,24 @@ pub(super) fn render_actions_menu(
                 out = Some(SftpViewAction::Navigate {
                     side: menu.side,
                     path: next,
+                });
+                close_menu = true;
+            }
+
+            if draw_menu_item(
+                ui,
+                rect,
+                &mut y,
+                "sftp_act",
+                "preview",
+                &t!("sftp_ctx_preview"),
+                single_entry.as_ref().is_some_and(can_preview),
+                false,
+            ) && let Some(entry) = single_entry.clone()
+            {
+                out = Some(SftpViewAction::Preview {
+                    side: menu.side,
+                    entry,
                 });
                 close_menu = true;
             }
@@ -406,6 +425,8 @@ pub(super) fn render_context_menu(
     } else {
         8
     };
+    let previewable = single_entry.filter(|e| can_preview(e));
+    let item_count = item_count + usize::from(previewable.is_some());
     let menu_h = item_count as f32 * ITEM_H + 12.0;
 
     let screen = ctx.content_rect();
@@ -420,6 +441,25 @@ pub(super) fn render_context_menu(
             let (rect, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
             paint_menu_card(ui.painter(), rect);
             let mut y = rect.top() + 6.0;
+
+            if let Some(entry) = previewable
+                && draw_menu_item(
+                    ui,
+                    rect,
+                    &mut y,
+                    "sftp_ctx",
+                    "preview",
+                    &t!("sftp_ctx_preview"),
+                    true,
+                    false,
+                )
+            {
+                out = Some(SftpViewAction::Preview {
+                    side: menu.side,
+                    entry: entry.clone(),
+                });
+                close_menu = true;
+            }
 
             if !is_target {
                 let _ = draw_menu_item(

@@ -1,3 +1,4 @@
+pub mod attach;
 pub mod bar;
 pub mod search;
 pub mod snippets_popover;
@@ -134,6 +135,8 @@ pub fn render_terminal(
     is_guest: bool,
     // Whether keys go here: with the screen split, only one of the terminals takes them.
     active: bool,
+    // Whether pasted images and dropped files can be uploaded to the server.
+    can_attach: bool,
 ) -> Option<(usize, usize)> {
     let font_id = FontId::monospace(font_size);
     let (cell_w, cell_h) = ui.fonts_mut(|f| {
@@ -554,6 +557,11 @@ pub fn render_terminal(
         painter.rect_filled(cur_rect, 0.0, hex(term_theme.cursor).linear_multiply(0.55));
     }
 
+    let can_attach = can_attach && !read_only;
+    if can_attach && active {
+        attach::handle_drop(ui, rect, cmd_tx);
+    }
+
     // Keyboard & scroll input
     let has_focus = response.has_focus() || !did_focus;
     let is_hovered = response.hovered();
@@ -577,6 +585,10 @@ pub fn render_terminal(
                     if !read_only {
                         let _ = cmd_tx.send(SshCommand::Data(vec![0x18]));
                     }
+                    link_state.popover_open = false;
+                }
+                Event::PasteImage(image) if has_focus && can_attach => {
+                    attach::send_image(cmd_tx, image);
                     link_state.popover_open = false;
                 }
                 Event::Paste(text) if has_focus => {

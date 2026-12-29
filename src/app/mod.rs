@@ -9,7 +9,7 @@ mod sync;
 use crate::core::local_shell;
 use crate::core::monitor::{MonitorCommand, MonitorEvent, MonitorHandle, spawn_monitor_session};
 use crate::core::serial::{SerialConfig, SerialEvent, SerialSession, spawn_serial_session};
-use crate::core::ssh::{SshCommand, SshEvent, SshSession, spawn_ssh_session};
+use crate::core::ssh::{AttachEvent, SshCommand, SshEvent, SshSession, spawn_ssh_session};
 use crate::core::term_theme;
 use crate::core::terminal::{TermEvent, TerminalState};
 use crate::storage::gist_sync::{SyncConfig, load_sync_config};
@@ -43,6 +43,7 @@ use crate::ui::views::hosts::{SerialModalAction, SerialModalState, render_serial
 use crate::ui::views::logs::{LogCategory, LogLevel, LogsAction, LogsState, render_logs_view};
 use crate::ui::views::server_tools::{MonitorPanelAction, MonitorPanelState, render_monitor_panel};
 use crate::ui::views::sftp::{PaneViewInfo, SftpViewAction, render_sftp_view};
+use crate::ui::views::terminal::attach::{AttachNotice, render_notice};
 use crate::ui::views::terminal::bar::{TERM_BAR_H, TermBarAction, render_terminal_bar};
 use crate::ui::views::terminal::search::{TerminalSearch, render_search};
 use crate::ui::views::terminal::snippets_popover::{
@@ -117,6 +118,7 @@ struct TerminalTab {
     share_host: Option<crate::core::multiplayer::ShareHost>,
     share_starting: bool,
     search: Option<TerminalSearch>,
+    attach_notice: Option<AttachNotice>,
     raw_history: Vec<u8>,
     is_guest: bool,
     /// A shell of this computer.
@@ -490,6 +492,7 @@ impl RustmiusApp {
             share_host: None,
             share_starting: false,
             search: None,
+            attach_notice: None,
             raw_history: Vec::new(),
             is_guest: false,
             is_local: false,
@@ -527,6 +530,7 @@ impl RustmiusApp {
             share_host: None,
             share_starting: false,
             search: None,
+            attach_notice: None,
             raw_history: Vec::new(),
             is_guest: false,
             is_local: false,
@@ -572,6 +576,7 @@ impl RustmiusApp {
             share_host: None,
             share_starting: false,
             search: None,
+            attach_notice: None,
             raw_history: Vec::new(),
             is_guest: false,
             is_local: true,
@@ -855,6 +860,7 @@ impl RustmiusApp {
                     share_host: None,
                     share_starting: false,
                     search: None,
+                    attach_notice: None,
                     raw_history: Vec::new(),
                     is_guest: true,
                     is_local: false,
@@ -882,6 +888,7 @@ impl RustmiusApp {
             share_host: None,
             share_starting: false,
             search: None,
+            attach_notice: None,
             raw_history: Vec::new(),
             is_guest: true,
             is_local: false,
@@ -1379,6 +1386,19 @@ impl RustmiusApp {
                                     .as_bytes(),
                                 );
                             }
+                            SshEvent::Attach(event) => {
+                                tab.attach_notice = match event {
+                                    AttachEvent::Started => Some(AttachNotice::Sending),
+                                    AttachEvent::Done(paths) => {
+                                        let bracketed = tab.terminal.is_bracketed_paste();
+                                        let bytes =
+                                            crate::core::terminal::paste_bytes(&paths, bracketed);
+                                        let _ = ssh.cmd_tx.send(SshCommand::Data(bytes));
+                                        None
+                                    }
+                                    AttachEvent::Failed(e) => Some(AttachNotice::failed(e)),
+                                };
+                            }
                             SshEvent::HostKeyVerification(prompt, reply) => {
                                 self.pending_host_keys.push_back(PendingHostKey {
                                     tab_id: tab.id,
@@ -1405,7 +1425,7 @@ impl RustmiusApp {
                         match cmd {
                             SshCommand::Data(bytes) => session.send_bytes(bytes),
                             SshCommand::Close => session.close(),
-                            SshCommand::Resize { .. } => {}
+                            SshCommand::Resize { .. } | SshCommand::Attach(_) => {}
                         }
                     }
                     while let Ok(evt) = session.evt_rx.try_recv() {
@@ -2137,11 +2157,13 @@ impl eframe::App for RustmiusApp {
                                         && tab.search.is_none()
                                         && self.term_snippets_open != Some(tab.id)
                                         && !self.command_palette.open,
+                                    tab.reconnect_to.is_some() && tab.state.is_connected(),
                                 ) && let Some(host) = &tab.share_host
                                 {
                                     host.broadcast_resize(cols as u32, rows as u32);
                                 }
                             });
+                            render_notice(ui, term_rect, &mut tab.attach_notice);
                             render_search(ui, tab.id, term_rect, &mut tab.terminal, &mut tab.search);
                             match render_terminal_bar(
                                 ui,
