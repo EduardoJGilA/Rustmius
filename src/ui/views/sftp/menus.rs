@@ -771,8 +771,7 @@ pub(super) fn render_bookmarks_menu(
                     theme::text_muted(),
                 );
             } else {
-                let list_rect =
-                    Rect::from_min_size(pos2(rect.left(), cur_y), vec2(bm_w, list_h));
+                let list_rect = Rect::from_min_size(pos2(rect.left(), cur_y), vec2(bm_w, list_h));
                 let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
                 egui::ScrollArea::vertical()
                     .id_salt("sftp_bm_scroll")

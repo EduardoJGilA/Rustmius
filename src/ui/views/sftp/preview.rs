@@ -303,9 +303,7 @@ pub fn render_text_editor(
     ctx: &egui::Context,
     editor: &mut Option<TextEditorState>,
 ) -> Option<SftpViewAction> {
-    let Some(state) = editor.as_mut() else {
-        return None;
-    };
+    let state = editor.as_mut()?;
     let mut out = None;
     let mut close = false;
 
@@ -424,7 +422,12 @@ pub fn render_text_editor(
                     theme::text_disabled()
                 },
             );
-            if can_save && (save_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || save_hotkey) {
+            if can_save
+                && (save_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    || save_hotkey)
+            {
                 state.saving = true;
                 state.error = None;
                 out = Some(SftpViewAction::SaveTextFile {

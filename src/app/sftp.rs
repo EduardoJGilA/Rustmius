@@ -821,10 +821,7 @@ impl RustmiusApp {
                 if images.len() <= 1 {
                     return;
                 }
-                let cur_idx = images
-                    .iter()
-                    .position(|e| e.name == cur_name)
-                    .unwrap_or(0);
+                let cur_idx = images.iter().position(|e| e.name == cur_name).unwrap_or(0);
                 let len = images.len() as isize;
                 let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
                 let next_entry = images[next_idx].clone();
