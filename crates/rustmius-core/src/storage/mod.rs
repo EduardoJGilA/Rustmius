@@ -89,6 +89,8 @@ pub struct Host {
     pub terminal_theme: Option<String>,
     #[serde(default)]
     pub font_size: Option<u8>,
+    #[serde(default)]
+    pub sftp_bookmarks: Vec<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -121,6 +123,7 @@ impl Host {
             jump: None,
             terminal_theme: None,
             font_size: None,
+            sftp_bookmarks: Vec::new(),
             updated_at: Utc::now(),
         }
     }
@@ -167,6 +170,8 @@ pub struct Vault {
     pub snippets: Vec<snippet::Snippet>,
     #[serde(default)]
     pub deleted_snippets: HashMap<Uuid, DateTime<Utc>>,
+    #[serde(default)]
+    pub local_sftp_bookmarks: Vec<String>,
     /// Fields written by newer versions, kept so that syncing does not erase them.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,

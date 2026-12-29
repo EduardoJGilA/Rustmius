@@ -1,9 +1,8 @@
 //! Context menu and Actions dropdown popovers for SFTP panels.
 
-use super::state::can_preview;
 use super::state::{
-    DeleteItem, PaneSide, PanelState, SftpDialog, SftpUiState, SftpViewAction, join_path,
-    parse_perms_mode,
+    DeleteItem, PaneSide, PanelState, SftpDialog, SftpUiState, SftpViewAction, can_edit_text,
+    can_preview, join_path, parse_perms_mode,
 };
 use crate::i18n::Language;
 use crate::ui::media::icons::{self, IconStyle, regular};
@@ -426,7 +425,9 @@ pub(super) fn render_context_menu(
         8
     };
     let previewable = single_entry.filter(|e| can_preview(e));
-    let item_count = item_count + usize::from(previewable.is_some());
+    let editable_text = single_entry.filter(|e| !can_preview(e) && can_edit_text(e));
+    let item_count =
+        item_count + usize::from(previewable.is_some()) + usize::from(editable_text.is_some());
     let menu_h = item_count as f32 * ITEM_H + 12.0;
 
     let screen = ctx.content_rect();
@@ -455,6 +456,25 @@ pub(super) fn render_context_menu(
                 )
             {
                 out = Some(SftpViewAction::Preview {
+                    side: menu.side,
+                    entry: entry.clone(),
+                });
+                close_menu = true;
+            }
+
+            if let Some(entry) = editable_text
+                && draw_menu_item(
+                    ui,
+                    rect,
+                    &mut y,
+                    "sftp_ctx",
+                    "rename",
+                    &t!("sftp_ctx_quick_edit"),
+                    true,
+                    false,
+                )
+            {
+                out = Some(SftpViewAction::OpenTextEditor {
                     side: menu.side,
                     entry: entry.clone(),
                 });
@@ -625,6 +645,235 @@ pub(super) fn render_context_menu(
     if close_menu || (!menu.just_opened && area_resp.response.clicked_elsewhere()) {
         ui_state.context_menu = None;
     } else if let Some(m) = &mut ui_state.context_menu {
+        m.just_opened = false;
+    }
+
+    out
+}
+
+pub(super) fn render_bookmarks_menu(
+    ctx: &egui::Context,
+    ui_state: &mut SftpUiState,
+    left_panel: &mut PanelState,
+    left_bookmarks: &[String],
+    right_panel: &mut PanelState,
+    right_bookmarks: &[String],
+    _lang: Language,
+) -> Option<SftpViewAction> {
+    let menu = ui_state.bookmarks_menu.clone()?;
+    let mut out = None;
+    let mut close_menu = false;
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui_state.bookmarks_menu = None;
+        return None;
+    }
+
+    let (panel, bookmarks) = match menu.side {
+        PaneSide::Left => (left_panel, left_bookmarks),
+        PaneSide::Right => (right_panel, right_bookmarks),
+    };
+    let current_path = panel.path.clone();
+    let is_bookmarked = bookmarks.iter().any(|b| b == &current_path);
+
+    let bm_w = 290.0_f32;
+    let visible_rows = bookmarks.len().min(8);
+    let list_h = if bookmarks.is_empty() {
+        32.0
+    } else {
+        visible_rows as f32 * ITEM_H
+    };
+    let menu_h = ITEM_H + 10.0 + list_h + 12.0;
+
+    let screen = ctx.content_rect();
+    let x = (menu.anchor.right() - bm_w)
+        .min(screen.right() - bm_w - 8.0)
+        .max(8.0);
+    let y = (menu.anchor.bottom() + 4.0)
+        .min(screen.bottom() - menu_h - 8.0)
+        .max(8.0);
+    let menu_rect = Rect::from_min_size(pos2(x, y), vec2(bm_w, menu_h));
+
+    let area_resp = egui::Area::new(Id::unique("sftp_bookmarks_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(menu_rect.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
+            paint_menu_card(ui.painter(), rect);
+            let mut cur_y = rect.top() + 6.0;
+
+            // Toggle bookmark for current folder
+            let toggle_rect =
+                Rect::from_min_size(pos2(rect.left() + 6.0, cur_y), vec2(bm_w - 12.0, ITEM_H));
+            let toggle_resp = ui
+                .interact(toggle_rect, Id::unique("sftp_bm_toggle"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if toggle_resp.hovered() {
+                ui.painter()
+                    .rect_filled(toggle_rect, CornerRadius::same(6), theme::shade(16));
+            }
+            icons::paint(
+                ui.painter(),
+                pos2(toggle_rect.left() + 18.0, toggle_rect.center().y),
+                if is_bookmarked {
+                    regular::TRASH
+                } else {
+                    regular::PLUS
+                },
+                14.0,
+                if is_bookmarked {
+                    theme::danger()
+                } else {
+                    theme::accent()
+                },
+                IconStyle::Regular,
+            );
+            let toggle_label = if is_bookmarked {
+                t!("sftp_bookmark_remove_current")
+            } else {
+                t!("sftp_bookmark_add_current")
+            };
+            ui.painter().text(
+                pos2(toggle_rect.left() + 34.0, toggle_rect.center().y),
+                Align2::LEFT_CENTER,
+                &*toggle_label,
+                theme::medium(12.5),
+                if is_bookmarked {
+                    theme::danger()
+                } else {
+                    theme::accent()
+                },
+            );
+            if toggle_resp.clicked() {
+                out = Some(SftpViewAction::ToggleBookmark {
+                    side: menu.side,
+                    path: current_path.clone(),
+                });
+                close_menu = true;
+            }
+            cur_y += ITEM_H + 4.0;
+
+            ui.painter().line_segment(
+                [
+                    pos2(rect.left() + 10.0, cur_y),
+                    pos2(rect.right() - 10.0, cur_y),
+                ],
+                Stroke::new(1.0, theme::separator()),
+            );
+            cur_y += 6.0;
+
+            if bookmarks.is_empty() {
+                ui.painter().text(
+                    pos2(rect.center().x, cur_y + 14.0),
+                    Align2::CENTER_CENTER,
+                    &*t!("sftp_bookmarks_empty"),
+                    theme::regular(12.0),
+                    theme::text_muted(),
+                );
+            } else {
+                let list_rect =
+                    Rect::from_min_size(pos2(rect.left(), cur_y), vec2(bm_w, list_h));
+                let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+                egui::ScrollArea::vertical()
+                    .id_salt("sftp_bm_scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut list_ui, |ui| {
+                        for (idx, bm) in bookmarks.iter().enumerate() {
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(vec2(bm_w, ITEM_H), Sense::hover());
+                            let item_rect = Rect::from_min_max(
+                                pos2(row_rect.left() + 6.0, row_rect.top()),
+                                pos2(row_rect.right() - 32.0, row_rect.bottom()),
+                            );
+                            let del_rect = Rect::from_center_size(
+                                pos2(row_rect.right() - 18.0, row_rect.center().y),
+                                vec2(22.0, 22.0),
+                            );
+                            let resp = ui
+                                .interact(
+                                    item_rect,
+                                    Id::unique(("sftp_bm_item", idx)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(bm);
+                            let del_resp = ui
+                                .interact(
+                                    del_rect,
+                                    Id::unique(("sftp_bm_del", idx)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let p = ui.painter();
+                            if resp.hovered() {
+                                p.rect_filled(item_rect, CornerRadius::same(6), theme::shade(16));
+                            }
+                            if del_resp.hovered() {
+                                p.rect_filled(del_rect, CornerRadius::same(5), theme::shade(18));
+                            }
+                            icons::paint(
+                                p,
+                                pos2(item_rect.left() + 14.0, item_rect.center().y),
+                                regular::FOLDER_SIMPLE,
+                                14.0,
+                                if bm == &current_path {
+                                    theme::accent()
+                                } else {
+                                    theme::text_muted()
+                                },
+                                IconStyle::Regular,
+                            );
+                            let text_clip = Rect::from_min_max(
+                                pos2(item_rect.left() + 28.0, item_rect.top()),
+                                pos2(item_rect.right() - 4.0, item_rect.bottom()),
+                            );
+                            p.with_clip_rect(text_clip).text(
+                                pos2(item_rect.left() + 28.0, item_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                bm,
+                                theme::regular(12.5),
+                                if bm == &current_path {
+                                    theme::accent()
+                                } else {
+                                    theme::text_primary()
+                                },
+                            );
+                            icons::paint(
+                                p,
+                                del_rect.center(),
+                                regular::X,
+                                12.0,
+                                if del_resp.hovered() {
+                                    theme::danger()
+                                } else {
+                                    theme::text_muted()
+                                },
+                                IconStyle::Regular,
+                            );
+                            if resp.clicked() {
+                                if bm != &panel.path {
+                                    panel.navigate(bm.clone());
+                                    out = Some(SftpViewAction::Navigate {
+                                        side: menu.side,
+                                        path: bm.clone(),
+                                    });
+                                }
+                                close_menu = true;
+                            }
+                            if del_resp.clicked() {
+                                out = Some(SftpViewAction::RemoveBookmark {
+                                    side: menu.side,
+                                    path: bm.clone(),
+                                });
+                            }
+                        }
+                    });
+            }
+        });
+
+    if close_menu || (!menu.just_opened && area_resp.response.clicked_elsewhere()) {
+        ui_state.bookmarks_menu = None;
+    } else if let Some(m) = &mut ui_state.bookmarks_menu {
         m.just_opened = false;
     }
 

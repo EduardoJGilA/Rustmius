@@ -123,6 +123,7 @@ struct TerminalTab {
     is_guest: bool,
     /// A shell of this computer.
     is_local: bool,
+    pending_cd: Option<String>,
     guest_room_state:
         Option<std::sync::Arc<std::sync::Mutex<Option<crate::core::multiplayer::RoomState>>>>,
 }
@@ -458,6 +459,15 @@ impl RustmiusApp {
     }
 
     fn connect_host(&mut self, host: Host, ctx: &egui::Context) {
+        self.connect_host_in_dir(host, None, ctx);
+    }
+
+    pub(super) fn connect_host_in_dir(
+        &mut self,
+        host: Host,
+        initial_dir: Option<String>,
+        ctx: &egui::Context,
+    ) {
         let id = Uuid::new_v4();
         let content_size = ctx.content_rect().size();
         let avail = egui::vec2(content_size.x, (content_size.y - 40.0).max(100.0));
@@ -496,6 +506,7 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: false,
             is_local: false,
+            pending_cd: initial_dir,
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -534,6 +545,7 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: false,
             is_local: false,
+            pending_cd: None,
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -580,6 +592,7 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: false,
             is_local: true,
+            pending_cd: None,
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -864,6 +877,7 @@ impl RustmiusApp {
                     raw_history: Vec::new(),
                     is_guest: true,
                     is_local: false,
+                    pending_cd: None,
                     guest_room_state: None,
                 });
                 self.active = ActiveTab::Session(id);
@@ -892,6 +906,7 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: true,
             is_local: false,
+            pending_cd: None,
             guest_room_state: Some(room_state),
         });
         self.active = ActiveTab::Session(id);
@@ -1277,6 +1292,13 @@ impl RustmiusApp {
                         match evt {
                             SshEvent::Connected => {
                                 tab.state.on_connected();
+                                if let Some(dir) = tab.pending_cd.take()
+                                    && !dir.is_empty()
+                                {
+                                    let escaped = dir.replace('\'', "'\\''");
+                                    let cmd = format!("cd '{escaped}'\n");
+                                    let _ = ssh.cmd_tx.send(SshCommand::Data(cmd.into_bytes()));
+                                }
                                 let msg = if tab.is_guest {
                                     t!("mp_connected_log").into_owned()
                                 } else if tab.is_local {
@@ -2260,6 +2282,8 @@ impl eframe::App for RustmiusApp {
                     }
                 }
                 ActiveTab::Sftp => {
+                    let left_bm = self.sftp_bookmarks_for(crate::ui::views::sftp::PaneSide::Left);
+                    let right_bm = self.sftp_bookmarks_for(crate::ui::views::sftp::PaneSide::Right);
                     let left_info = PaneViewInfo {
                         status: &self.sftp.left.status,
                         title: &self.sftp.left.title,
@@ -2269,6 +2293,7 @@ impl eframe::App for RustmiusApp {
                         source: &self.sftp.left.source,
                         show_logs: self.sftp.left.show_logs,
                         logs: &self.sftp.left.logs,
+                        bookmarks: &left_bm,
                     };
                     let right_info = PaneViewInfo {
                         status: &self.sftp.right.status,
@@ -2279,6 +2304,7 @@ impl eframe::App for RustmiusApp {
                         source: &self.sftp.right.source,
                         show_logs: self.sftp.right.show_logs,
                         logs: &self.sftp.right.logs,
+                        bookmarks: &right_bm,
                     };
                     sftp_action = render_sftp_view(
                         ui,
