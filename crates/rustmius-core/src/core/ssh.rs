@@ -1,4 +1,4 @@
-use crate::core::sftp::media::{Attachment, upload_attachments};
+use crate::core::sftp::media::{Attachment, download_preview, upload_attachments};
 use crate::repaint::Repaint;
 use crate::storage::jump::{ConnectTarget, Hop};
 use crate::storage::known_hosts::{
@@ -32,6 +32,8 @@ pub enum SshCommand {
     },
     /// Uploads files and answers with their paths. Own SSH sessions only.
     Attach(Vec<Attachment>),
+    /// Reads an image. Own SSH sessions only.
+    Preview(String),
     Close,
 }
 
@@ -72,6 +74,11 @@ pub enum SshEvent {
     Output(Vec<u8>),
     ExitStatus(u32),
     Attach(AttachEvent),
+    /// Answer to [`SshCommand::Preview`].
+    Preview {
+        path: String,
+        content: std::result::Result<Vec<u8>, String>,
+    },
     Error(String),
     Closed,
     HostKeyVerification(
@@ -715,6 +722,15 @@ async fn run_ssh(
                                 Err(e) => AttachEvent::Failed(format!("{e:#}")),
                             };
                             let _ = evt_tx.send(SshEvent::Attach(event)).await;
+                            ctx.request_repaint();
+                        });
+                    }
+                    Some(SshCommand::Preview(path)) => {
+                        let (session, evt_tx, ctx) = (session.opener(), evt_tx.clone(), ctx.clone());
+                        tokio::spawn(async move {
+                            let content = download_preview(&session, &path).await;
+                            let content = content.map_err(|e| format!("{e:#}"));
+                            let _ = evt_tx.send(SshEvent::Preview { path, content }).await;
                             ctx.request_repaint();
                         });
                     }

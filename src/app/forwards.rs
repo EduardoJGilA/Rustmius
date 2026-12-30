@@ -142,7 +142,8 @@ impl RustmiusApp {
                     SshEvent::OsDetected(_)
                     | SshEvent::Output(_)
                     | SshEvent::ExitStatus(_)
-                    | SshEvent::Attach(_) => {}
+                    | SshEvent::Attach(_)
+                    | SshEvent::Preview { .. } => {}
                 }
             }
             if closed {

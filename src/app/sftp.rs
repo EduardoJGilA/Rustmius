@@ -1,15 +1,16 @@
 use super::RustmiusApp;
 use super::modals::{PendingCredential, PendingHostKey};
 use crate::core::sftp::{
-    FileEntry, MediaKind, SftpCommand, SftpEvent, SftpHandle, list_local_dir, local_chmod,
-    local_copy, local_create_dir, local_delete, local_rename, media_kind, spawn_sftp_session,
+    FileEntry, MediaKind, SearchRequest, SftpCommand, SftpEvent, SftpHandle, list_local_dir,
+    local_chmod, local_copy, local_create_dir, local_delete, local_rename, media_kind,
+    search_local, spawn_sftp_session,
 };
 use crate::core::ssh::SshEvent;
 use crate::storage::jump::resolve_target;
 use crate::storage::{Host, HostSource, OsKind};
 use crate::ui::views::sftp::{
-    ImagePreview, PaneSide, PaneStatus, PanelState, ReuploadChoice, SftpDialog, SftpUiState,
-    SftpViewAction, join_path, parent_path,
+    ImagePreview, PaneSide, PaneStatus, PanelSearch, PanelState, ReuploadChoice, SftpDialog,
+    SftpUiState, SftpViewAction, join_path, parent_path,
 };
 use chrono::Utc;
 use std::path::PathBuf;
@@ -25,6 +26,30 @@ fn open_with_os(path: &std::path::Path) {
         .args(["/C", "start", ""])
         .arg(path)
         .spawn();
+}
+
+/// The folder to open for a typed path and, if it was a file, the name to select there.
+pub(super) fn resolve_local(typed: &str) -> std::io::Result<(String, Option<String>)> {
+    let typed = if typed == "~" { "~/" } else { typed };
+    let mut path = crate::core::ssh::expand_tilde(typed);
+    // Like on servers, and not from wherever the app was started.
+    if path.is_relative()
+        && let Some(dirs) = directories::BaseDirs::new()
+    {
+        path = dirs.home_dir().join(path);
+    }
+    let is_dir = std::fs::metadata(&path)?.is_dir();
+    let (dir, name) = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if !is_dir => (dir, Some(name.to_string_lossy().into_owned())),
+        _ => (path.as_path(), None),
+    };
+    // Windows would answer with a \\?\ path, which nobody wants to read.
+    let dir = if cfg!(windows) {
+        dir.to_path_buf()
+    } else {
+        dir.canonicalize()?
+    };
+    Ok((dir.to_string_lossy().into_owned(), name))
 }
 
 const SFTP_LEFT_TAB_ID: Uuid = Uuid::from_u128(1);
@@ -169,6 +194,34 @@ impl RustmiusApp {
         }
     }
 
+    /// Shows a path of a host, or of this computer without one, in the SFTP tab.
+    pub(super) fn open_path_in_sftp(
+        &mut self,
+        host: Option<Host>,
+        path: String,
+        ctx: &egui::Context,
+    ) {
+        let side = if let Some(host) = host {
+            self.open_host_in_sftp(host, ctx);
+            PaneSide::Right
+        } else {
+            self.active = super::ActiveTab::Sftp;
+            if self.sftp.left.status != PaneStatus::Local
+                && self.sftp.right.status == PaneStatus::Local
+            {
+                PaneSide::Right
+            } else {
+                if self.sftp.left.status != PaneStatus::Local {
+                    self.close_sftp_pane(PaneSide::Left);
+                    self.sftp.left.open_local();
+                }
+                PaneSide::Left
+            }
+        };
+        // While connecting, this waits in the channel.
+        self.handle_sftp_action(SftpViewAction::GoTo { side, path }, ctx);
+    }
+
     fn connect_sftp_host(&mut self, side: PaneSide, host: Host, ctx: &egui::Context) {
         self.logs.push(
             crate::ui::views::logs::LogCategory::Sftp,
@@ -275,8 +328,10 @@ impl RustmiusApp {
                                     reply,
                                 });
                             }
-                            SshEvent::Output(_) | SshEvent::ExitStatus(_) | SshEvent::Attach(_) => {
-                            }
+                            SshEvent::Output(_)
+                            | SshEvent::ExitStatus(_)
+                            | SshEvent::Attach(_)
+                            | SshEvent::Preview { .. } => {}
                         },
                         SftpEvent::Log(msg) => {
                             pane.logs.push(msg);
@@ -291,6 +346,10 @@ impl RustmiusApp {
                             if path == pane.panel.path {
                                 pane.panel.set_entries(entries);
                             }
+                        }
+                        SftpEvent::Arrived { dir, select } => {
+                            pane.panel.arrive(dir, select);
+                            pane.panel.loading = true;
                         }
                         SftpEvent::ListError { path, err } => {
                             if path == pane.panel.path {
@@ -548,6 +607,43 @@ impl RustmiusApp {
                     let _ = tx.send(SftpCommand::ListDir(path));
                 }
             }
+            SftpViewAction::GoTo { side, path } => {
+                if let Some(handle) = &self.sftp.pane(side).handle {
+                    let _ = handle.cmd_tx.send(SftpCommand::GoTo(path));
+                } else {
+                    let panel = &mut self.sftp.pane_mut(side).panel;
+                    match resolve_local(&path) {
+                        Ok((dir, select)) => {
+                            panel.arrive(dir.clone(), select);
+                            self.load_local_sftp_dir(side, &dir);
+                        }
+                        Err(e) => panel.error = Some(format!("{path}: {e}")),
+                    }
+                }
+            }
+            SftpViewAction::Search { side, query } => {
+                let pane = self.sftp.pane_mut(side);
+                let search = PanelSearch {
+                    root: pane.panel.path.clone(),
+                    query,
+                    results: Default::default(),
+                };
+                let request = SearchRequest {
+                    root: search.root.clone(),
+                    query: search.query.clone(),
+                    hidden: pane.panel.show_hidden,
+                    results: std::sync::Arc::downgrade(&search.results),
+                };
+                pane.panel.selected = None;
+                pane.panel.selected_items.clear();
+                pane.panel.search = Some(search);
+                if let Some(handle) = &pane.handle {
+                    let _ = handle.cmd_tx.send(SftpCommand::Search(request));
+                } else {
+                    let repaint = super::repaint(ctx);
+                    std::thread::spawn(move || search_local(request, repaint));
+                }
+            }
             SftpViewAction::Refresh(side) => {
                 let p = self.sftp.pane(side).panel.path.clone();
                 if self.sftp.pane(side).status == PaneStatus::Local {
@@ -569,6 +665,10 @@ impl RustmiusApp {
                         self.connect_host(host, ctx);
                     }
                 }
+            }
+            SftpViewAction::OpenTerminalAt { side, path } => {
+                let host = self.sftp.pane(side).host.clone();
+                self.open_terminal_at(host, &path, ctx);
             }
             SftpViewAction::SelectLocal(side) => {
                 self.close_sftp_pane(side);

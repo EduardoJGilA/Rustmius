@@ -419,11 +419,11 @@ pub(super) fn render_context_menu(
     let single_entry = (selected_entries.len() == 1).then(|| &selected_entries[0]);
     let is_single_file = single_entry.is_some_and(|e| !e.is_dir);
     let item_count = if is_single_file {
-        7
-    } else if is_target {
-        6
-    } else {
         8
+    } else if is_target {
+        7
+    } else {
+        9
     };
     let previewable = single_entry.filter(|e| can_preview(e));
     let item_count = item_count + usize::from(previewable.is_some());
@@ -617,6 +617,26 @@ pub(super) fn render_context_menu(
                     mode_bits: parse_perms_mode(&entry.perms, entry.is_dir),
                     owner: entry.owner.clone().unwrap_or_else(|| "--".to_string()),
                     group: entry.group.clone().unwrap_or_else(|| "--".to_string()),
+                });
+                close_menu = true;
+            }
+
+            if draw_menu_item(
+                ui,
+                rect,
+                &mut y,
+                "sftp_ctx",
+                "terminal",
+                &t!("term_path_new_tab"),
+                true,
+                false,
+            ) {
+                out = Some(SftpViewAction::OpenTerminalAt {
+                    side: menu.side,
+                    path: match single_entry {
+                        Some(entry) if entry.is_dir => join_path(panel_path, &entry.name),
+                        _ => panel_path.clone(),
+                    },
                 });
                 close_menu = true;
             }
