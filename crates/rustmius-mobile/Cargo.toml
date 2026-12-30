@@ -1,6 +1,6 @@
 [package]
 name = "rustmius-mobile"
-version = "3.4.1"
+version = "3.5.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Kotlin bindings to rustmius-core for the Android app"

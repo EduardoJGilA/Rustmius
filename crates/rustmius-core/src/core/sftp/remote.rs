@@ -83,6 +83,12 @@ pub enum SftpCommand {
     },
     /// Reads a small file into memory.
     Preview(String),
+    /// Writes UTF-8 text content back to a remote file.
+    WriteText {
+        path: String,
+        content: Vec<u8>,
+        refresh_dir: String,
+    },
     /// Lets this computer's browser play a file, given its MIME type, without downloading it all.
     Stream(String, &'static str),
     Close,
@@ -116,6 +122,10 @@ pub enum SftpEvent {
     Preview {
         path: String,
         content: Result<Vec<u8>, String>,
+    },
+    TextSaved {
+        path: String,
+        result: Result<(), String>,
     },
     OpenUrl(String),
     TransferProgress {
@@ -481,6 +491,40 @@ async fn run_sftp(
                     let _ = evt_tx.send(SftpEvent::Preview { path, content }).await;
                     ctx.request_repaint();
                 });
+            }
+            SftpCommand::WriteText {
+                path,
+                content,
+                refresh_dir,
+            } => {
+                let res = async {
+                    let mut file = sftp
+                        .create(&path)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    file.write_all(&content).await?;
+                    file.flush().await?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+                .map_err(|e| format!("{e:#}"));
+                let ok = res.is_ok();
+                let _ = evt_tx
+                    .send(SftpEvent::TextSaved { path, result: res })
+                    .await;
+                if ok {
+                    send_remote_listing(
+                        &sftp,
+                        refresh_dir,
+                        &remote_users,
+                        &remote_groups,
+                        &evt_tx,
+                        &ctx,
+                    )
+                    .await;
+                } else {
+                    ctx.request_repaint();
+                }
             }
             SftpCommand::Stream(path, mime) => {
                 let event = match media::serve(sftp.clone(), path, mime).await {

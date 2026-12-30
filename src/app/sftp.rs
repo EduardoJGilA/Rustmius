@@ -10,7 +10,7 @@ use crate::storage::jump::resolve_target;
 use crate::storage::{Host, HostSource, OsKind};
 use crate::ui::views::sftp::{
     ImagePreview, PaneSide, PaneStatus, PanelSearch, PanelState, ReuploadChoice, SftpDialog,
-    SftpUiState, SftpViewAction, join_path, parent_path,
+    SftpUiState, SftpViewAction, TextEditorState, join_path, parent_path,
 };
 use chrono::Utc;
 use std::path::PathBuf;
@@ -160,6 +160,19 @@ impl SftpTabState {
 }
 
 impl RustmiusApp {
+    pub(super) fn sftp_bookmarks_for(&self, side: PaneSide) -> Vec<String> {
+        let pane = self.sftp.pane(side);
+        if pane.status == PaneStatus::Local {
+            return self.vault.local_sftp_bookmarks.clone();
+        }
+        if let Some(host) = &pane.host
+            && let Some(vh) = self.vault.hosts.iter().find(|h| h.id == host.id)
+        {
+            return vh.sftp_bookmarks.clone();
+        }
+        Vec::new()
+    }
+
     fn load_local_sftp_dir(&mut self, side: PaneSide, path: &str) {
         let pane = self.sftp.pane_mut(side);
         pane.panel.loading = false;
@@ -283,6 +296,7 @@ impl RustmiusApp {
         let mut transfer_updates: Vec<crate::ui::views::sftp::SftpTransfer> = Vec::new();
         let mut transfer_done: Vec<u64> = Vec::new();
         let mut previewed: Option<(String, Result<Vec<u8>, String>)> = None;
+        let mut text_saved: Option<(String, Result<(), String>)> = None;
 
         {
             let pane = self.sftp.pane_mut(side);
@@ -338,7 +352,8 @@ impl RustmiusApp {
                         }
                         SftpEvent::Home(home) => {
                             let show_hidden = pane.panel.show_hidden;
-                            pane.panel = PanelState::new(home);
+                            pane.panel = PanelState::new(home.clone());
+                            pane.panel.home_dir = Some(home);
                             pane.panel.show_hidden = show_hidden;
                             pane.panel.loading = true;
                         }
@@ -368,6 +383,9 @@ impl RustmiusApp {
                             relays.push((temp_path, target_name, is_dir));
                         }
                         SftpEvent::Preview { path, content } => previewed = Some((path, content)),
+                        SftpEvent::TextSaved { path, result } => {
+                            text_saved = Some((path, result));
+                        }
                         SftpEvent::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
                         SftpEvent::OpenLocalFile(path) => {
                             open_files.push(path);
@@ -401,13 +419,50 @@ impl RustmiusApp {
             }
         }
 
-        if let Some((path, content)) = previewed
-            && let Some(preview) = &mut self.sftp.ui_state.preview
-            && preview.path == path
+        if let Some((path, content)) = previewed {
+            if let Some(preview) = &mut self.sftp.ui_state.preview
+                && preview.path == path
+            {
+                match content {
+                    Ok(bytes) => preview.load(ctx, move || Ok(bytes)),
+                    Err(e) => preview.fail(e),
+                }
+            } else if let Some(editor) = &mut self.sftp.ui_state.text_editor
+                && editor.path == path
+            {
+                editor.loading = false;
+                match content {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            editor.original = text.clone();
+                            editor.content = text;
+                            editor.error = None;
+                        }
+                        Err(_) => {
+                            editor.error = Some("File is not valid UTF-8 text.".to_string());
+                        }
+                    },
+                    Err(e) => {
+                        editor.error = Some(e);
+                    }
+                }
+            }
+        }
+
+        if let Some((path, result)) = text_saved
+            && let Some(editor) = &mut self.sftp.ui_state.text_editor
+            && editor.path == path
         {
-            match content {
-                Ok(bytes) => preview.load(ctx, move || Ok(bytes)),
-                Err(e) => preview.fail(e),
+            editor.saving = false;
+            match result {
+                Ok(()) => {
+                    editor.original = editor.content.clone();
+                    editor.error = None;
+                    editor.saved_notice_until = Some(ctx.input(|i| i.time) + 2.0);
+                }
+                Err(e) => {
+                    editor.error = Some(e);
+                }
             }
         }
 
@@ -656,13 +711,14 @@ impl RustmiusApp {
             }
             SftpViewAction::OpenTerminal(side) => {
                 if let Some(host) = self.sftp.pane(side).host.clone() {
+                    let current_dir = self.sftp.pane(side).panel.path.clone();
                     if let Some(existing) = self.tabs.iter().find(|t| {
                         t.state.is_connected()
                             && t.reconnect_to.as_ref().is_some_and(|h| h.id == host.id)
                     }) {
                         self.active = super::ActiveTab::Session(existing.id);
                     } else {
-                        self.connect_host(host, ctx);
+                        self.connect_host_in_dir(host, Some(current_dir), ctx);
                     }
                 }
             }
@@ -822,7 +878,22 @@ impl RustmiusApp {
                         let _ = handle.cmd_tx.send(SftpCommand::Stream(path, mime));
                     }
                     (MediaKind::Image, handle) => {
-                        let mut preview = ImagePreview::new(path.clone(), entry.name);
+                        let images: Vec<FileEntry> = pane
+                            .panel
+                            .visible_entries()
+                            .into_iter()
+                            .filter(|e| {
+                                !e.is_dir && matches!(media_kind(&e.name), Some(MediaKind::Image))
+                            })
+                            .cloned()
+                            .collect();
+                        let index = images
+                            .iter()
+                            .position(|e| e.name == entry.name)
+                            .unwrap_or(0);
+                        let total = images.len().max(1);
+                        let mut preview =
+                            ImagePreview::new(side, path.clone(), entry.name, index, total);
                         if local {
                             preview.load(ctx, move || Ok(std::fs::read(path)?));
                         } else if let Some(handle) = handle {
@@ -831,6 +902,187 @@ impl RustmiusApp {
                         self.sftp.ui_state.preview = Some(preview);
                     }
                     _ => {}
+                }
+            }
+            SftpViewAction::PreviewStep(delta) => {
+                let Some(cur) = &self.sftp.ui_state.preview else {
+                    return;
+                };
+                let side = cur.side;
+                let cur_name = cur.name.clone();
+                let pane = self.sftp.pane(side);
+                let images: Vec<FileEntry> = pane
+                    .panel
+                    .visible_entries()
+                    .into_iter()
+                    .filter(|e| !e.is_dir && matches!(media_kind(&e.name), Some(MediaKind::Image)))
+                    .cloned()
+                    .collect();
+                if images.len() <= 1 {
+                    return;
+                }
+                let cur_idx = images.iter().position(|e| e.name == cur_name).unwrap_or(0);
+                let len = images.len() as isize;
+                let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+                let next_entry = images[next_idx].clone();
+                let local = pane.status == PaneStatus::Local;
+                let path = if local {
+                    std::path::Path::new(&pane.panel.path)
+                        .join(&next_entry.name)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    join_path(&pane.panel.path, &next_entry.name)
+                };
+                let mut preview =
+                    ImagePreview::new(side, path.clone(), next_entry.name, next_idx, images.len());
+                if local {
+                    preview.load(ctx, move || Ok(std::fs::read(path)?));
+                } else if let Some(handle) = &pane.handle {
+                    let _ = handle.cmd_tx.send(SftpCommand::Preview(path));
+                }
+                self.sftp.ui_state.preview = Some(preview);
+            }
+            SftpViewAction::OpenTextEditor { side, entry } => {
+                let pane = self.sftp.pane(side);
+                let local = pane.status == PaneStatus::Local;
+                let path = if local {
+                    std::path::Path::new(&pane.panel.path)
+                        .join(&entry.name)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    join_path(&pane.panel.path, &entry.name)
+                };
+                let mut editor = TextEditorState::new(side, path.clone(), entry.name);
+                if local {
+                    editor.loading = false;
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            editor.original = text.clone();
+                            editor.content = text;
+                        }
+                        Err(e) => {
+                            editor.error = Some(e.to_string());
+                        }
+                    }
+                } else if let Some(handle) = &pane.handle {
+                    let _ = handle.cmd_tx.send(SftpCommand::Preview(path));
+                }
+                self.sftp.ui_state.text_editor = Some(editor);
+            }
+            SftpViewAction::SaveTextFile {
+                side,
+                path,
+                content,
+            } => {
+                let pane = self.sftp.pane(side);
+                if pane.status == PaneStatus::Local {
+                    match std::fs::write(&path, &content) {
+                        Ok(()) => {
+                            if let Some(editor) = &mut self.sftp.ui_state.text_editor
+                                && editor.path == path
+                            {
+                                editor.saving = false;
+                                editor.original = content;
+                                editor.error = None;
+                                editor.saved_notice_until = Some(ctx.input(|i| i.time) + 2.0);
+                            }
+                            let dir = self.sftp.pane(side).panel.path.clone();
+                            self.load_local_sftp_dir(side, &dir);
+                        }
+                        Err(e) => {
+                            if let Some(editor) = &mut self.sftp.ui_state.text_editor
+                                && editor.path == path
+                            {
+                                editor.saving = false;
+                                editor.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                } else if let Some(handle) = &pane.handle {
+                    let refresh_dir = pane.panel.path.clone();
+                    let _ = handle.cmd_tx.send(SftpCommand::WriteText {
+                        path,
+                        content: content.into_bytes(),
+                        refresh_dir,
+                    });
+                }
+            }
+            SftpViewAction::ToggleBookmark { side, path } => {
+                let is_local = self.sftp.pane(side).status == PaneStatus::Local;
+                if is_local {
+                    if let Some(pos) = self
+                        .vault
+                        .local_sftp_bookmarks
+                        .iter()
+                        .position(|b| b == &path)
+                    {
+                        self.vault.local_sftp_bookmarks.remove(pos);
+                    } else {
+                        self.vault.local_sftp_bookmarks.push(path);
+                    }
+                    self.persist_vault(Some(ctx));
+                } else if let Some(host_id) = self.sftp.pane(side).host.as_ref().map(|h| h.id)
+                    && let Some(h) = self.vault.hosts.iter_mut().find(|h| h.id == host_id)
+                {
+                    if let Some(pos) = h.sftp_bookmarks.iter().position(|b| b == &path) {
+                        h.sftp_bookmarks.remove(pos);
+                    } else {
+                        h.sftp_bookmarks.push(path);
+                    }
+                    h.updated_at = Utc::now();
+                    self.persist_vault(Some(ctx));
+                }
+            }
+            SftpViewAction::RemoveBookmark { side, path } => {
+                let is_local = self.sftp.pane(side).status == PaneStatus::Local;
+                if is_local {
+                    self.vault.local_sftp_bookmarks.retain(|b| b != &path);
+                    self.persist_vault(Some(ctx));
+                } else if let Some(host_id) = self.sftp.pane(side).host.as_ref().map(|h| h.id)
+                    && let Some(h) = self.vault.hosts.iter_mut().find(|h| h.id == host_id)
+                {
+                    h.sftp_bookmarks.retain(|b| b != &path);
+                    h.updated_at = Utc::now();
+                    self.persist_vault(Some(ctx));
+                }
+            }
+            SftpViewAction::DropLocalFiles { target_side, paths } => {
+                let target_status = self.sftp.pane(target_side).status.clone();
+                let target_dir = self.sftp.pane(target_side).panel.path.clone();
+                for src in paths {
+                    let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned())
+                    else {
+                        continue;
+                    };
+                    let is_dir = src.is_dir();
+                    match target_status {
+                        PaneStatus::Local => {
+                            let dst = std::path::Path::new(&target_dir).join(&name);
+                            if dst != src
+                                && let Err(e) = local_copy(&src, &dst, is_dir)
+                            {
+                                self.sftp.pane_mut(target_side).panel.error = Some(e.to_string());
+                            }
+                        }
+                        PaneStatus::Connected => {
+                            if let Some(handle) = &self.sftp.pane(target_side).handle {
+                                let remote_path = join_path(&target_dir, &name);
+                                let _ = handle.cmd_tx.send(SftpCommand::Upload {
+                                    local_path: src,
+                                    remote_path,
+                                    is_dir,
+                                    refresh_dir: target_dir.clone(),
+                                    cleanup_local: false,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if target_status == PaneStatus::Local {
+                    self.load_local_sftp_dir(target_side, &target_dir);
                 }
             }
             SftpViewAction::OpenWith { side, entry } => {

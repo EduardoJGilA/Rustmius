@@ -36,6 +36,11 @@ pub struct PanelSearch {
 #[derive(Debug, Clone)]
 pub struct PanelState {
     pub path: String,
+    pub home_dir: Option<String>,
+    pub editing_path: bool,
+    pub path_draft: String,
+    pub path_focus_requested: bool,
+    pub path_copied_until: Option<f64>,
     pub history_back: Vec<String>,
     pub history_fwd: Vec<String>,
     pub entries: Vec<FileEntry>,
@@ -46,8 +51,6 @@ pub struct PanelState {
     pub filter_open: bool,
     pub filter_query: String,
     pub search: Option<PanelSearch>,
-    /// The path being typed, if any.
-    pub path_edit: Option<String>,
     /// Scroll to the selected entry once it is listed.
     pub reveal: bool,
     pub loading: bool,
@@ -58,6 +61,11 @@ impl PanelState {
     pub fn new(initial_path: String) -> Self {
         Self {
             path: initial_path,
+            home_dir: None,
+            editing_path: false,
+            path_draft: String::new(),
+            path_focus_requested: false,
+            path_copied_until: None,
             history_back: Vec::new(),
             history_fwd: Vec::new(),
             entries: Vec::new(),
@@ -68,7 +76,6 @@ impl PanelState {
             filter_open: false,
             filter_query: String::new(),
             search: None,
-            path_edit: None,
             reveal: false,
             loading: false,
             error: None,
@@ -76,10 +83,26 @@ impl PanelState {
     }
 
     pub fn new_local() -> Self {
-        Self::new(default_local_dir().to_string_lossy().into_owned())
+        let dir = default_local_dir().to_string_lossy().into_owned();
+        let mut s = Self::new(dir.clone());
+        s.home_dir = Some(dir);
+        s
+    }
+
+    pub fn begin_path_edit(&mut self) {
+        self.editing_path = true;
+        self.path_draft = self.path.clone();
+        self.path_focus_requested = true;
+    }
+
+    pub fn cancel_path_edit(&mut self) {
+        self.editing_path = false;
+        self.path_focus_requested = false;
     }
 
     pub fn navigate(&mut self, new_path: String) {
+        self.editing_path = false;
+        self.path_focus_requested = false;
         if new_path == self.path {
             return;
         }
@@ -222,6 +245,47 @@ pub struct PaneViewInfo<'a> {
     pub source: &'a HostSource,
     pub show_logs: bool,
     pub logs: &'a [String],
+    pub bookmarks: &'a [String],
+}
+
+#[derive(Debug, Clone)]
+pub struct SftpBookmarksMenu {
+    pub side: PaneSide,
+    pub anchor: Rect,
+    pub just_opened: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextEditorState {
+    pub side: PaneSide,
+    pub path: String,
+    pub name: String,
+    pub content: String,
+    pub original: String,
+    pub loading: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub saved_notice_until: Option<f64>,
+}
+
+impl TextEditorState {
+    pub fn new(side: PaneSide, path: String, name: String) -> Self {
+        Self {
+            side,
+            path,
+            name,
+            content: String::new(),
+            original: String::new(),
+            loading: true,
+            saving: false,
+            error: None,
+            saved_notice_until: None,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !self.loading && self.content != self.original
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -295,18 +359,130 @@ pub struct SftpTransfer {
     pub is_upload: bool,
 }
 
+pub const MAX_QUICK_EDIT_BYTES: u64 = 512 * 1024;
+
 pub(super) fn can_preview(entry: &FileEntry) -> bool {
     !entry.is_dir && crate::core::sftp::media_kind(&entry.name).is_some()
 }
 
-#[derive(Default)]
+pub fn can_edit_text(entry: &FileEntry) -> bool {
+    if entry.is_dir {
+        return false;
+    }
+    if let Some(sz) = entry.size
+        && sz > MAX_QUICK_EDIT_BYTES
+    {
+        return false;
+    }
+    let lower = entry.name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "dockerfile"
+            | "makefile"
+            | "readme"
+            | "license"
+            | ".gitignore"
+            | ".dockerignore"
+            | ".env"
+            | ".bashrc"
+            | ".zshrc"
+            | ".profile"
+            | "fstab"
+            | "hosts"
+            | "crontab"
+    ) || lower.starts_with(".env.")
+    {
+        return true;
+    }
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "jsonc"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "py"
+            | "rs"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sql"
+            | "xml"
+            | "svg"
+            | "log"
+            | "csv"
+            | "service"
+            | "timer"
+            | "socket"
+            | "nginx"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "go"
+            | "java"
+            | "kt"
+            | "rb"
+            | "php"
+            | "lua"
+            | "vim"
+    )
+}
+
 pub struct SftpUiState {
     pub preview: Option<ImagePreview>,
+    pub text_editor: Option<TextEditorState>,
     pub context_menu: Option<SftpContextMenu>,
     pub actions_menu: Option<SftpActionsMenu>,
+    pub bookmarks_menu: Option<SftpBookmarksMenu>,
     pub dialog: Option<SftpDialog>,
     pub dragging: Option<SftpDragState>,
     pub transfers: Vec<SftpTransfer>,
+    pub transfers_expanded: bool,
+    pub split_ratio: f32,
+    pub active_side: PaneSide,
+}
+
+impl Default for SftpUiState {
+    fn default() -> Self {
+        Self {
+            preview: None,
+            text_editor: None,
+            context_menu: None,
+            actions_menu: None,
+            bookmarks_menu: None,
+            dialog: None,
+            dragging: None,
+            transfers: Vec::new(),
+            transfers_expanded: false,
+            split_ratio: 0.5,
+            active_side: PaneSide::Right,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +554,28 @@ pub enum SftpViewAction {
         side: PaneSide,
         entry: FileEntry,
     },
+    PreviewStep(isize),
+    OpenTextEditor {
+        side: PaneSide,
+        entry: FileEntry,
+    },
+    SaveTextFile {
+        side: PaneSide,
+        path: String,
+        content: String,
+    },
+    ToggleBookmark {
+        side: PaneSide,
+        path: String,
+    },
+    RemoveBookmark {
+        side: PaneSide,
+        path: String,
+    },
+    DropLocalFiles {
+        target_side: PaneSide,
+        paths: Vec<PathBuf>,
+    },
     OpenWith {
         side: PaneSide,
         entry: FileEntry,
@@ -430,8 +628,17 @@ pub(super) fn unique_duplicate_name(name: &str, existing: &[FileEntry]) -> Strin
     format!("{name}_copy")
 }
 
+fn is_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.starts_with(r"\\")
+}
+
 pub fn join_path(base: &str, child: &str) -> String {
-    if base == "/" {
+    if is_windows_path(base) {
+        let trimmed = base.trim_end_matches(['\\', '/']);
+        format!("{trimmed}\\{child}")
+    } else if base == "/" {
         format!("/{child}")
     } else {
         let trimmed = base.trim_end_matches('/');
@@ -469,18 +676,50 @@ pub(super) fn typed_path(input: &str, base: &str) -> Option<String> {
 }
 
 pub fn parent_path(path: &str) -> Option<String> {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    match trimmed.rfind('/') {
-        Some(0) => Some("/".to_string()),
-        Some(idx) => Some(trimmed[..idx].to_string()),
-        None => None,
+    if is_windows_path(path) {
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        if trimmed.len() <= 2 && trimmed.ends_with(':') {
+            return None;
+        }
+        let idx = trimmed.rfind(['\\', '/'])?;
+        let prefix = &trimmed[..idx];
+        if prefix.len() == 2 && prefix.ends_with(':') {
+            Some(format!("{prefix}\\"))
+        } else {
+            Some(prefix.to_string())
+        }
+    } else {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed.rfind('/') {
+            Some(0) => Some("/".to_string()),
+            Some(idx) => Some(trimmed[..idx].to_string()),
+            None => None,
+        }
     }
 }
 
 pub fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
+    if is_windows_path(path) {
+        let normalized = path.replace('/', "\\");
+        let mut out = Vec::new();
+        let mut parts = normalized.split('\\').filter(|p| !p.is_empty());
+        let Some(drive) = parts.next() else {
+            return vec![(path.to_string(), path.to_string())];
+        };
+        let mut acc = format!("{drive}\\");
+        out.push((drive.to_string(), acc.clone()));
+        for part in parts {
+            if !acc.ends_with('\\') {
+                acc.push('\\');
+            }
+            acc.push_str(part);
+            out.push((part.to_string(), acc.clone()));
+        }
+        return out;
+    }
     if path == "/" || path.is_empty() {
         return vec![("/".to_string(), "/".to_string())];
     }
@@ -495,6 +734,88 @@ pub fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
         out.push(("/".to_string(), "/".to_string()));
     }
     out
+}
+
+/// Resolves a user-typed or pasted path from the editable address bar.
+/// Supports `~`, `~/sub`, absolute paths (POSIX or Windows), and relative paths.
+pub fn resolve_user_path(current: &str, home: Option<&str>, raw: &str, is_local: bool) -> String {
+    let input = raw.trim().trim_matches('"');
+    if input.is_empty() {
+        return current.to_string();
+    }
+    if input == "~" {
+        if let Some(h) = home {
+            return h.to_string();
+        }
+        return "/".to_string();
+    }
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+        && let Some(h) = home
+    {
+        return normalize_path(&join_path(h, rest), is_local);
+    }
+    if is_windows_path(input) {
+        return normalize_path(input, true);
+    }
+    if input.starts_with('/') {
+        return normalize_path(input, false);
+    }
+    // Relative path
+    normalize_path(
+        &join_path(current, input),
+        is_local && is_windows_path(current),
+    )
+}
+
+fn normalize_path(path: &str, windows_style: bool) -> String {
+    if windows_style || is_windows_path(path) {
+        let normalized = path.replace('/', "\\");
+        let bytes = normalized.as_bytes();
+        let (prefix, rest) = if bytes.len() >= 2 && bytes[1] == b':' {
+            (&normalized[..2], &normalized[2..])
+        } else {
+            ("", normalized.as_str())
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for part in rest.split('\\') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        if stack.is_empty() {
+            if !prefix.is_empty() {
+                format!("{prefix}\\")
+            } else {
+                "\\".to_string()
+            }
+        } else if !prefix.is_empty() {
+            format!("{prefix}\\{}", stack.join("\\"))
+        } else {
+            stack.join("\\")
+        }
+    } else {
+        let mut stack: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -523,6 +844,66 @@ mod tests {
             breadcrumb_segments("/"),
             vec![("/".to_string(), "/".to_string())]
         );
+    }
+
+    #[test]
+    fn path_helpers_handle_windows_and_user_input() {
+        assert_eq!(join_path(r"C:\Users", "eduar"), r"C:\Users\eduar");
+        assert_eq!(
+            parent_path(r"C:\Users\eduar"),
+            Some(r"C:\Users".to_string())
+        );
+        assert_eq!(parent_path(r"C:\Users"), Some(r"C:\".to_string()));
+        assert_eq!(parent_path(r"C:\"), None);
+
+        assert_eq!(
+            breadcrumb_segments(r"C:\Users\eduar"),
+            vec![
+                ("C:".to_string(), r"C:\".to_string()),
+                ("Users".to_string(), r"C:\Users".to_string()),
+                ("eduar".to_string(), r"C:\Users\eduar".to_string()),
+            ]
+        );
+
+        assert_eq!(
+            resolve_user_path("/var/log", Some("/home/pi"), "~", false),
+            "/home/pi"
+        );
+        assert_eq!(
+            resolve_user_path("/var/log", Some("/home/pi"), "~/projects/../docs", false),
+            "/home/pi/docs"
+        );
+        assert_eq!(
+            resolve_user_path("/mnt/storage", Some("/home/pi"), "HVTM/ep04", false),
+            "/mnt/storage/HVTM/ep04"
+        );
+        assert_eq!(
+            resolve_user_path(
+                "/mnt/storage",
+                Some("/home/pi"),
+                "  \"/etc/nginx\"  ",
+                false
+            ),
+            "/etc/nginx"
+        );
+        assert_eq!(
+            resolve_user_path(
+                r"C:\Users\eduar",
+                Some(r"C:\Users\eduar"),
+                r"D:\Games\..",
+                true
+            ),
+            r"D:\"
+        );
+    }
+
+    #[test]
+    fn text_editor_detection_matches_common_files() {
+        assert!(can_edit_text(&dummy_entry("config.yml", false)));
+        assert!(can_edit_text(&dummy_entry("Dockerfile", false)));
+        assert!(can_edit_text(&dummy_entry(".env.local", false)));
+        assert!(!can_edit_text(&dummy_entry("photo.jpg", false)));
+        assert!(!can_edit_text(&dummy_entry("folder", true)));
     }
 
     fn dummy_entry(name: &str, is_dir: bool) -> FileEntry {

@@ -1,6 +1,6 @@
 [package]
 name = "rustmius-core"
-version = "3.4.1"
+version = "3.5.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "UI-independent SSH, SFTP, tunnel, terminal and vault code of Rustmius"

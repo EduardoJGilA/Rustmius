@@ -43,10 +43,13 @@ use crate::ui::views::hosts::{SerialModalAction, SerialModalState, render_serial
 use crate::ui::views::logs::{LogCategory, LogLevel, LogsAction, LogsState, render_logs_view};
 use crate::ui::views::server_tools::{MonitorPanelAction, MonitorPanelState, render_monitor_panel};
 use crate::ui::views::sftp::{
-    ImagePreview, PaneViewInfo, SftpViewAction, render_preview, render_sftp_view,
+    ImagePreview, PaneSide, PaneViewInfo, SftpViewAction, render_preview, render_sftp_view,
 };
 use crate::ui::views::terminal::attach::{AttachNotice, render_notice};
 use crate::ui::views::terminal::bar::{TERM_BAR_H, TermBarAction, render_terminal_bar};
+use crate::ui::views::terminal::history_popover::{
+    CommandLineTracker, TermHistoryAction, TermHistoryState, render_terminal_history_popover,
+};
 use crate::ui::views::terminal::search::{TerminalSearch, render_search};
 use crate::ui::views::terminal::snippets_popover::{
     TermSnippetsAction, render_terminal_snippets_popover,
@@ -130,6 +133,8 @@ struct TerminalTab {
     is_guest: bool,
     /// A shell of this computer.
     is_local: bool,
+    pending_cd: Option<String>,
+    cmd_tracker: CommandLineTracker,
     guest_room_state:
         Option<std::sync::Arc<std::sync::Mutex<Option<crate::core::multiplayer::RoomState>>>>,
 }
@@ -244,6 +249,7 @@ pub struct RustmiusApp {
     update_rx: Option<std::sync::mpsc::Receiver<UpdateOutcome>>,
     term_snippets_open: Option<Uuid>,
     term_snippets_query: String,
+    term_history: TermHistoryState,
     csv_import: Option<CsvImportDialog>,
     ipc_rx: std::sync::mpsc::Receiver<String>,
     pending_ipc_uris: std::collections::VecDeque<String>,
@@ -405,6 +411,7 @@ impl RustmiusApp {
             update_rx: None,
             term_snippets_open: None,
             term_snippets_query: String::new(),
+            term_history: TermHistoryState::default(),
             csv_import: None,
             ipc_rx: {
                 let (ipc_tx, ipc_rx) = std::sync::mpsc::channel();
@@ -468,6 +475,15 @@ impl RustmiusApp {
     }
 
     fn connect_host(&mut self, host: Host, ctx: &egui::Context) {
+        self.connect_host_in_dir(host, None, ctx);
+    }
+
+    pub(super) fn connect_host_in_dir(
+        &mut self,
+        host: Host,
+        initial_dir: Option<String>,
+        ctx: &egui::Context,
+    ) {
         let id = Uuid::new_v4();
         let content_size = ctx.content_rect().size();
         let avail = egui::vec2(content_size.x, (content_size.y - 40.0).max(100.0));
@@ -506,6 +522,8 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: false,
             is_local: false,
+            pending_cd: initial_dir,
+            cmd_tracker: CommandLineTracker::default(),
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -544,6 +562,8 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: false,
             is_local: false,
+            pending_cd: None,
+            cmd_tracker: CommandLineTracker::default(),
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -594,6 +614,8 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: false,
             is_local: true,
+            pending_cd: None,
+            cmd_tracker: CommandLineTracker::default(),
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
@@ -633,7 +655,8 @@ impl RustmiusApp {
         match action {
             PathAction::Preview(path) => {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
-                let mut preview = ImagePreview::new(preview_key(tab.id, &path), name);
+                let mut preview =
+                    ImagePreview::new(PaneSide::Left, preview_key(tab.id, &path), name, 0, 1);
                 if tab.is_local {
                     preview.load(ctx, move || {
                         let (dir, name) = sftp::resolve_local(&path)?;
@@ -944,6 +967,8 @@ impl RustmiusApp {
                     raw_history: Vec::new(),
                     is_guest: true,
                     is_local: false,
+                    pending_cd: None,
+                    cmd_tracker: CommandLineTracker::default(),
                     guest_room_state: None,
                 });
                 self.active = ActiveTab::Session(id);
@@ -972,6 +997,8 @@ impl RustmiusApp {
             raw_history: Vec::new(),
             is_guest: true,
             is_local: false,
+            pending_cd: None,
+            cmd_tracker: CommandLineTracker::default(),
             guest_room_state: Some(room_state),
         });
         self.active = ActiveTab::Session(id);
@@ -1198,6 +1225,17 @@ impl RustmiusApp {
                     tab.search = Some(TerminalSearch::default());
                 }
             }
+            Shortcut::History => {
+                if let ActiveTab::Session(id) = self.active
+                    && self
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == id && t.state.shows_terminal())
+                {
+                    self.term_snippets_open = None;
+                    self.term_history.toggle(id);
+                }
+            }
             Shortcut::Split => {
                 let split = self.split_shown().is_some();
                 let with = if split {
@@ -1357,6 +1395,13 @@ impl RustmiusApp {
                         match evt {
                             SshEvent::Connected => {
                                 tab.state.on_connected();
+                                if let Some(dir) = tab.pending_cd.take()
+                                    && !dir.is_empty()
+                                {
+                                    let escaped = dir.replace('\'', "'\\''");
+                                    let cmd = format!("cd '{escaped}'\n");
+                                    let _ = ssh.cmd_tx.send(SshCommand::Data(cmd.into_bytes()));
+                                }
                                 let msg = if tab.is_guest {
                                     t!("mp_connected_log").into_owned()
                                 } else if tab.is_local {
@@ -2107,6 +2152,11 @@ impl eframe::App for RustmiusApp {
         let mut toggle_monitor_req: Option<(Uuid, Host)> = None;
         let mut open_snippets_nav = false;
         let mut insert_snippet: Option<(Uuid, Uuid)> = None;
+        let mut history_cmd_req: Option<(Uuid, String, bool)> = None;
+        let mut save_history_snippet: Option<String> = None;
+        let mut delete_history_cmd: Option<String> = None;
+        let mut clear_history_all = false;
+        let mut submitted_cmds: Vec<String> = Vec::new();
         let mut toggle_split_from_bar = false;
         let split = self.split_shown();
         egui::CentralPanel::default()
@@ -2239,6 +2289,8 @@ impl eframe::App for RustmiusApp {
                                     ui,
                                     &mut tab.terminal,
                                     cmd_tx,
+                                    &mut tab.cmd_tracker,
+                                    &mut submitted_cmds,
                                     term_theme,
                                     host_font_size,
                                     self.app_settings.copy_on_select,
@@ -2246,12 +2298,13 @@ impl eframe::App for RustmiusApp {
                                     self.app_settings.language,
                                     guest_read_only,
                                     tab.is_guest,
-                                    // The search box, snippets popover, or command palette keeps the keys.
+                                    // The search box, snippets/history popover, or command palette keeps the keys.
                                     tab.id == id
                                         && tab.search.is_none()
                                         && self.term_snippets_open != Some(tab.id)
+                                        && self.term_history.open_for != Some(tab.id)
                                         && !self.command_palette.open
- && self.terminal_preview.is_none(),
+                                        && self.terminal_preview.is_none(),
                                     tab.reconnect_to.is_some() && tab.state.is_connected(),
                                     tab.reconnect_to.is_some() || tab.is_local,
                                 );
@@ -2289,8 +2342,14 @@ impl eframe::App for RustmiusApp {
                                         toggle_monitor_req = Some((tab.id, host));
                                     }
                                 }
+                                TermBarAction::OpenHistory => {
+                                    self.active = ActiveTab::Session(tab.id);
+                                    self.term_snippets_open = None;
+                                    self.term_history.toggle(tab.id);
+                                }
                                 TermBarAction::OpenSnippets => {
                                     self.active = ActiveTab::Session(tab.id);
+                                    self.term_history.close();
                                     if self.term_snippets_open == Some(tab.id) {
                                         self.term_snippets_open = None;
                                     } else {
@@ -2337,6 +2396,37 @@ impl eframe::App for RustmiusApp {
                                     TermSnippetsAction::None => {}
                                 }
                             }
+                            if self.term_history.open_for == Some(tab.id) {
+                                match render_terminal_history_popover(
+                                    ctx,
+                                    tab.id,
+                                    term_rect,
+                                    &self.vault.command_history,
+                                    &mut self.term_history,
+                                ) {
+                                    TermHistoryAction::Insert(cmd) => {
+                                        history_cmd_req = Some((tab.id, cmd, false));
+                                        self.term_history.close();
+                                    }
+                                    TermHistoryAction::Run(cmd) => {
+                                        history_cmd_req = Some((tab.id, cmd, true));
+                                        self.term_history.close();
+                                    }
+                                    TermHistoryAction::SaveAsSnippet(cmd) => {
+                                        save_history_snippet = Some(cmd);
+                                    }
+                                    TermHistoryAction::Delete(cmd) => {
+                                        delete_history_cmd = Some(cmd);
+                                    }
+                                    TermHistoryAction::ClearAll => {
+                                        clear_history_all = true;
+                                    }
+                                    TermHistoryAction::Close => {
+                                        self.term_history.close();
+                                    }
+                                    TermHistoryAction::None => {}
+                                }
+                            }
                         } else {
                             match render_connecting_screen(
                                 ui,
@@ -2362,6 +2452,8 @@ impl eframe::App for RustmiusApp {
                     }
                 }
                 ActiveTab::Sftp => {
+                    let left_bm = self.sftp_bookmarks_for(PaneSide::Left);
+                    let right_bm = self.sftp_bookmarks_for(PaneSide::Right);
                     let left_info = PaneViewInfo {
                         status: &self.sftp.left.status,
                         title: &self.sftp.left.title,
@@ -2371,6 +2463,7 @@ impl eframe::App for RustmiusApp {
                         source: &self.sftp.left.source,
                         show_logs: self.sftp.left.show_logs,
                         logs: &self.sftp.left.logs,
+                        bookmarks: &left_bm,
                     };
                     let right_info = PaneViewInfo {
                         status: &self.sftp.right.status,
@@ -2381,6 +2474,7 @@ impl eframe::App for RustmiusApp {
                         source: &self.sftp.right.source,
                         show_logs: self.sftp.right.show_logs,
                         logs: &self.sftp.right.logs,
+                        bookmarks: &right_bm,
                     };
                     sftp_action = render_sftp_view(
                         ui,
@@ -2552,6 +2646,11 @@ impl eframe::App for RustmiusApp {
                     self.send_snippet(snip_id, tab_id, false);
                 }
             }
+            PaletteAction::InsertHistory(cmd) => {
+                if let Some(tab_id) = active_session_id {
+                    history_cmd_req = Some((tab_id, cmd, false));
+                }
+            }
             PaletteAction::ToggleForward(fwd_id) => self.toggle_forward(fwd_id, ctx),
             PaletteAction::Navigate(nav) => {
                 self.active = ActiveTab::Vaults;
@@ -2564,6 +2663,51 @@ impl eframe::App for RustmiusApp {
         }
         if let Some((snip_id, tab_id)) = insert_snippet {
             self.send_snippet(snip_id, tab_id, false);
+        }
+        if let Some((tab_id, cmd, run)) = history_cmd_req
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            let cmd_tx = match &tab.transport {
+                SessionTransport::Ssh(ssh) => &ssh.cmd_tx,
+                SessionTransport::Serial { cmd_tx, .. } => cmd_tx,
+            };
+            let mut bytes =
+                crate::core::terminal::paste_bytes(&cmd, tab.terminal.is_bracketed_paste());
+            if run {
+                bytes.push(b'\r');
+                submitted_cmds.push(cmd);
+            } else {
+                tab.cmd_tracker.on_text(&cmd);
+            }
+            let _ = cmd_tx.send(SshCommand::Data(bytes));
+        }
+        let mut vault_dirty = false;
+        for cmd in submitted_cmds {
+            if self.vault.record_command(&cmd) {
+                vault_dirty = true;
+            }
+        }
+        if let Some(cmd) = save_history_snippet {
+            let label = cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+            let label = if label.is_empty() { cmd.clone() } else { label };
+            self.vault.snippets.push(crate::storage::snippet::Snippet {
+                id: Uuid::new_v4(),
+                label,
+                command: cmd,
+                updated_at: Utc::now(),
+            });
+            vault_dirty = true;
+        }
+        if let Some(cmd) = delete_history_cmd {
+            self.vault.command_history.retain(|c| c != &cmd);
+            vault_dirty = true;
+        }
+        if clear_history_all {
+            self.vault.command_history.clear();
+            vault_dirty = true;
+        }
+        if vault_dirty {
+            self.persist_vault(Some(ctx));
         }
         if open_snippets_nav {
             self.active = ActiveTab::Vaults;

@@ -3,7 +3,7 @@ members = ["crates/rustmius-core", "crates/rustmius-mobile"]
 
 [package]
 name = "rustmius"
-version = "3.4.1"
+version = "3.5.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Fast, native, open-source SSH client and host manager built in Rust"

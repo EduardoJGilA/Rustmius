@@ -38,6 +38,7 @@ Rustmius aims to be a fast, native, open-source SSH client and server management
 - [x] **Resource Monitoring UI**: Agentless real-time graphical overview of CPU, RAM, disk, uptime, and network usage directly alongside any SSH session
 - [x] **Docker & Systemd Management**: Inspect running/stopped containers and services with one-click start/stop/restart
 - [x] **Quick Server Actions**: Top CPU/RAM processes and open listening ports without typing repetitive commands
+- [x] **SFTP Power Features (v3.5.0)**: Editable path bar (`Ctrl+L`), smart breadcrumb collapsing, per-host & local folder bookmarks, image gallery preview with zoom, quick text/code editor, OS drag-and-drop uploads, resizable split divider, expandable transfer queue, keyboard shortcuts, and "Open terminal here" (`cd`)
 
 ---
 
