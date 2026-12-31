@@ -15,7 +15,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
 PKG_NAME="rustmius"
-VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+VERSION="${RUSTMIUS_VERSION:-$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')}"
+VERSION="${VERSION#v}"
 MAINTAINER="${DEB_MAINTAINER:-Clement Balarot <clement.balarot@gmail.com>}"
 DEB_ARCH="$(dpkg --print-architecture)"
 

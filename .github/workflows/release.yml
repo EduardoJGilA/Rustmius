@@ -94,7 +94,6 @@ jobs:
     # Use macos-15-intel to avoid GitHub's saturated macOS arm64 runner pool;
     # Xcode's universal macOS SDK cross-compiles both aarch64 and x86_64 cleanly.
     runs-on: macos-15-intel
-    continue-on-error: true
     timeout-minutes: 45
     permissions:
       contents: read
@@ -131,13 +130,20 @@ jobs:
           strip rustmius || true
           mv rustmius "${{ matrix.artifact_name }}"
 
-      - name: Package Rustmius.app
+      - name: Install dmgbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild-venv"
+          "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --quiet dmgbuild
+
+      - name: Package Rustmius.app (.app.zip & .dmg)
         env:
           RUSTMIUS_BIN: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
           RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
+          DMGBUILD: ${{ runner.temp }}/dmgbuild-venv/bin/dmgbuild
         run: |
           ./packages/macos/install.sh dist
           ditto -c -k --keepParent dist/Rustmius.app "$RUSTMIUS_BIN.app.zip"
+          ./packages/macos/create-dmg.sh dist/Rustmius.app "$RUSTMIUS_BIN.dmg"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
@@ -146,6 +152,7 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
             target/${{ matrix.target }}/release/${{ matrix.artifact_name }}.app.zip
+            target/${{ matrix.target }}/release/${{ matrix.artifact_name }}.dmg
 
   deb:
     name: Build .deb (Debian/Ubuntu, ${{ matrix.arch }})
@@ -191,6 +198,7 @@ jobs:
       - name: Build .deb package
         env:
           SKIP_BUILD: "1"
+          RUSTMIUS_VERSION: ${{ inputs.tag_name || github.ref_name }}
         run: ./packages/deb/build-deb.sh
 
       - name: Upload .deb artifact
@@ -316,7 +324,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build, build-macos, deb, windows-installer, android]
-    if: always() && needs.build.result == 'success' && needs.deb.result == 'success' && needs.windows-installer.result == 'success' && needs.android.result == 'success'
+    if: always() && needs.build.result == 'success' && needs.build-macos.result == 'success' && needs.deb.result == 'success' && needs.windows-installer.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts

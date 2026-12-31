@@ -124,7 +124,6 @@ pub fn estimate_terminal_grid(ctx: &egui::Context, font_size: f32, avail: Vec2) 
     compute_grid_size(avail, cell_w, cell_h)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// What to do with the path that was right-clicked.
 pub enum PathAction {
     /// Shows an image over the terminal.
@@ -148,6 +147,7 @@ pub struct TerminalOutput {
     pub path_action: Option<PathAction>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_terminal(
     ui: &mut Ui,
     terminal: &mut TerminalState,

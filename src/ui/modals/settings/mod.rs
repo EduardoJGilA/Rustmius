@@ -28,6 +28,13 @@ pub enum SettingsTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Downloading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOnboardingStep {
     ChooseMode,
     Configure { is_existing: bool },
@@ -50,8 +57,9 @@ pub struct SettingsModalState {
     pub sync_status: Option<String>,
     pub sync_error: Option<String>,
     pub update_available: Option<crate::core::updater::UpdateInfo>,
-    pub update_busy: bool,
+    pub update_phase: UpdatePhase,
     pub update_status: Option<String>,
+    pub update_error: Option<String>,
 }
 
 impl Default for SettingsModalState {
@@ -72,8 +80,9 @@ impl Default for SettingsModalState {
             sync_status: None,
             sync_error: None,
             update_available: None,
-            update_busy: false,
+            update_phase: UpdatePhase::Idle,
             update_status: None,
+            update_error: None,
         }
     }
 }
@@ -403,6 +412,7 @@ pub fn render_settings_modal(
                         ui.add_space(14.0);
 
                         settings_card(ui, |ui| {
+                            let update_busy = state.update_phase != UpdatePhase::Idle;
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -410,48 +420,98 @@ pub fn render_settings_modal(
                                             .font(theme::semibold(13.5))
                                             .color(theme::text_primary()),
                                     );
-                                    let subtitle = if let Some(info) = &state.update_available {
-                                        t!("update_available", version = &info.version).into_owned()
+                                    if let Some(info) = &state.update_available {
+                                        ui.label(
+                                            RichText::new(
+                                                t!("update_available", version = &info.version)
+                                                    .into_owned(),
+                                            )
+                                            .font(theme::regular(12.0))
+                                            .color(theme::ACCENT_GREEN),
+                                        );
+                                    } else if state.update_status.is_none()
+                                        && state.update_error.is_none()
+                                    {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "v{}",
+                                                crate::core::updater::current_version()
+                                            ))
+                                            .font(theme::regular(12.0))
+                                            .color(theme::text_muted()),
+                                        );
+                                    }
+                                    if let Some(err) = &state.update_error {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(theme::regular(11.5))
+                                                .color(theme::danger()),
+                                        );
                                     } else if let Some(status) = &state.update_status {
-                                        status.clone()
-                                    } else {
-                                        format!("v{}", crate::core::updater::current_version())
-                                    };
-                                    ui.label(
-                                        RichText::new(subtitle).font(theme::regular(12.0)).color(
-                                            if state.update_available.is_some() {
-                                                theme::ACCENT_GREEN
-                                            } else {
-                                                theme::text_muted()
-                                            },
-                                        ),
-                                    );
+                                        ui.label(
+                                            RichText::new(status)
+                                                .font(theme::regular(11.5))
+                                                .color(theme::text_muted()),
+                                        );
+                                    }
                                 });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if let Some(info) = state.update_available.clone() {
-                                            let btn = egui::Button::new(
-                                                RichText::new(&*t!("update_now"))
-                                                    .font(theme::semibold(12.0))
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(theme::ACCENT_GREEN)
-                                            .corner_radius(CornerRadius::same(7))
-                                            .min_size(vec2(110.0, 30.0));
-                                            if ui
-                                                .add_enabled(!state.update_busy, btn)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
+                                            if info.asset_url.is_some() {
+                                                let install_label = if state.update_phase
+                                                    == UpdatePhase::Downloading
+                                                {
+                                                    t!("update_downloading_short")
+                                                } else {
+                                                    t!("update_now")
+                                                };
+                                                let btn = egui::Button::new(
+                                                    RichText::new(&*install_label)
+                                                        .font(theme::semibold(12.0))
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(theme::ACCENT_GREEN)
+                                                .corner_radius(CornerRadius::same(7))
+                                                .min_size(vec2(110.0, 30.0));
+                                                if ui
+                                                    .add_enabled(!update_busy, btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        SyncUiAction::InstallUpdate(info.clone());
+                                                }
+                                            }
+                                            if info.asset_url.is_none()
+                                                || state.update_error.is_some()
                                             {
-                                                action = SyncUiAction::InstallUpdate(info);
+                                                let open_btn = egui::Button::new(
+                                                    RichText::new(&*t!("update_open_release"))
+                                                        .font(theme::medium(12.0))
+                                                        .color(theme::text_primary()),
+                                                )
+                                                .fill(theme::shade(16))
+                                                .corner_radius(CornerRadius::same(7))
+                                                .min_size(vec2(110.0, 30.0));
+                                                if ui
+                                                    .add(open_btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    ctx.open_url(egui::OpenUrl::new_tab(
+                                                        &info.html_url,
+                                                    ));
+                                                }
                                             }
                                         }
-                                        let check_label = if state.update_busy {
-                                            t!("update_checking")
-                                        } else {
-                                            t!("update_check")
-                                        };
+                                        let check_label =
+                                            if state.update_phase == UpdatePhase::Checking {
+                                                t!("update_checking")
+                                            } else {
+                                                t!("update_check")
+                                            };
                                         let check_btn = egui::Button::new(
                                             RichText::new(&*check_label)
                                                 .font(theme::medium(12.0))
@@ -461,7 +521,7 @@ pub fn render_settings_modal(
                                         .corner_radius(CornerRadius::same(7))
                                         .min_size(vec2(120.0, 30.0));
                                         if ui
-                                            .add_enabled(!state.update_busy, check_btn)
+                                            .add_enabled(!update_busy, check_btn)
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
                                         {

@@ -5,7 +5,7 @@
 #define MyAppProtocol "rustmius"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.3.0"
+  #define MyAppVersion "3.5.0"
 #endif
 
 #ifndef SourceExe
@@ -38,6 +38,9 @@ OutputBaseFilename=rustmius-windows-x86_64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+WizardImageFile=wizard-sidebar.bmp
+WizardSmallImageFile=wizard-small.bmp
+WizardImageStretch=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes

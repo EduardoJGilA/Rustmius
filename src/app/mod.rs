@@ -184,7 +184,7 @@ enum UpdateOutcome {
         Result<Option<crate::core::updater::UpdateInfo>, String>,
         bool,
     ),
-    Installed(Result<(), String>),
+    Installed(Result<crate::core::updater::InstallOutcome, String>),
 }
 
 struct ActiveMonitor {
@@ -1045,12 +1045,13 @@ impl RustmiusApp {
     }
 
     pub(super) fn spawn_update_check(&mut self, ctx: egui::Context, manual: bool) {
-        if self.settings_modal.update_busy {
+        if self.settings_modal.update_phase != crate::ui::modals::settings::UpdatePhase::Idle {
             return;
         }
         if manual {
-            self.settings_modal.update_busy = true;
+            self.settings_modal.update_phase = crate::ui::modals::settings::UpdatePhase::Checking;
             self.settings_modal.update_status = Some(t!("update_checking").into_owned());
+            self.settings_modal.update_error = None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
@@ -1071,11 +1072,12 @@ impl RustmiusApp {
         info: crate::core::updater::UpdateInfo,
         ctx: egui::Context,
     ) {
-        if self.settings_modal.update_busy {
+        if self.settings_modal.update_phase != crate::ui::modals::settings::UpdatePhase::Idle {
             return;
         }
-        self.settings_modal.update_busy = true;
+        self.settings_modal.update_phase = crate::ui::modals::settings::UpdatePhase::Downloading;
         self.settings_modal.update_status = Some(t!("update_downloading").into_owned());
+        self.settings_modal.update_error = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
         self.rt.spawn(async move {
@@ -1091,20 +1093,22 @@ impl RustmiusApp {
         });
     }
 
-    fn drain_update_events(&mut self) {
+    fn drain_update_events(&mut self, ctx: &egui::Context) {
         let mut done = false;
         if let Some(rx) = &self.update_rx
             && let Ok(outcome) = rx.try_recv()
         {
             done = true;
-            self.settings_modal.update_busy = false;
+            self.settings_modal.update_phase = crate::ui::modals::settings::UpdatePhase::Idle;
             match outcome {
                 UpdateOutcome::Checked(Ok(Some(info)), _) => {
                     self.settings_modal.update_available = Some(info);
                     self.settings_modal.update_status = None;
+                    self.settings_modal.update_error = None;
                 }
                 UpdateOutcome::Checked(Ok(None), manual) => {
                     self.settings_modal.update_available = None;
+                    self.settings_modal.update_error = None;
                     if manual {
                         self.settings_modal.update_status =
                             Some(t!("update_up_to_date").into_owned());
@@ -1112,14 +1116,24 @@ impl RustmiusApp {
                 }
                 UpdateOutcome::Checked(Err(err), manual) => {
                     if manual {
-                        self.settings_modal.update_status = Some(err);
+                        self.settings_modal.update_status = None;
+                        self.settings_modal.update_error = Some(err);
                     }
                 }
-                UpdateOutcome::Installed(Ok(())) => {
+                UpdateOutcome::Installed(Ok(
+                    crate::core::updater::InstallOutcome::RestartRequired,
+                )) => {
+                    self.settings_modal.update_error = None;
+                    self.settings_modal.update_status = Some(t!("update_restarting").into_owned());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateOutcome::Installed(Ok(crate::core::updater::InstallOutcome::Launched)) => {
+                    self.settings_modal.update_error = None;
                     self.settings_modal.update_status = Some(t!("update_launching").into_owned());
                 }
                 UpdateOutcome::Installed(Err(err)) => {
-                    self.settings_modal.update_status = Some(err);
+                    self.settings_modal.update_status = None;
+                    self.settings_modal.update_error = Some(err);
                 }
             }
         }
@@ -1792,7 +1806,7 @@ impl eframe::App for RustmiusApp {
         self.drain_sftp_events(ctx);
         self.drain_forward_events();
         self.drain_monitor_events();
-        self.drain_update_events();
+        self.drain_update_events(ctx);
         self.drain_sync_events(ctx);
         while let Ok(uri) = self.ipc_rx.try_recv() {
             self.pending_ipc_uris.push_back(uri);
@@ -1944,6 +1958,10 @@ impl eframe::App for RustmiusApp {
                     self.app_settings.language,
                     gist_sync,
                     split.is_some(),
+                    self.settings_modal
+                        .update_available
+                        .as_ref()
+                        .map(|u| u.version.as_str()),
                 );
             });
 

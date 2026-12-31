@@ -87,6 +87,7 @@ fn paint_gradient(painter: &Painter, rect: Rect) {
     painter.add(Shape::mesh(mesh));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     ui: &mut Ui,
     active: ActiveTab,
@@ -95,6 +96,7 @@ pub fn render_titlebar(
     lang: Language,
     gist_sync: GistSyncState,
     split: bool,
+    update_version: Option<&str>,
 ) -> TitlebarAction {
     let mut action = TitlebarAction::None;
     let rect = ui.max_rect();
@@ -130,7 +132,7 @@ pub fn render_titlebar(
 
     // Hamburger menu button
     let ham = Rect::from_center_size(pos2(left + 22.0, cy), vec2(30.0, 30.0));
-    if icon_button_at(
+    let ham_resp = icon_button_at(
         ui,
         &painter,
         ham,
@@ -141,12 +143,24 @@ pub fn render_titlebar(
         *menu_open,
         true,
         false,
-    )
-    .clicked()
-    {
+    );
+    if let Some(ver) = update_version {
+        painter.circle_filled(
+            pos2(ham.right() - 5.5, ham.top() + 5.5),
+            3.5,
+            theme::ACCENT_GREEN,
+        );
+        ham_resp
+            .clone()
+            .on_hover_text(t!("update_available", version = ver).into_owned());
+    }
+    if ham_resp.clicked() {
         *menu_open = !*menu_open;
     }
-    let settings_label = t!("menu_settings");
+    let settings_label = match update_version {
+        Some(ver) => format!("{} (v{ver})", &*t!("menu_settings")),
+        None => t!("menu_settings").into_owned(),
+    };
     // What the menu offers for the session on screen, in the order of its entries.
     let mut offers: Vec<(String, &str, SplitWith)> = Vec::new();
     let current = sessions.iter().find(|s| active == ActiveTab::Session(s.id));

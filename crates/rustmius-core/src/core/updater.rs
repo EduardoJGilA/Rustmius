@@ -16,6 +16,14 @@ pub fn current_version() -> &'static str {
     raw.strip_prefix('v').unwrap_or(raw)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// External installer or folder was opened; current process can keep running.
+    Launched,
+    /// Detached updater script is waiting for this process to exit before replacing and relaunching.
+    RestartRequired,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub version: String,
@@ -108,7 +116,7 @@ pub async fn check_for_update(current: &str, platform_asset: &str) -> Result<Opt
         .strip_prefix('v')
         .unwrap_or(&rel.tag_name)
         .to_string();
-    let asset = rel.assets.iter().find(|a| a.name == platform_asset);
+    let asset = find_platform_asset(&rel.assets, platform_asset);
     let sums = rel.assets.iter().find(|a| a.name == "SHA256SUMS.txt");
 
     Ok(Some(UpdateInfo {
@@ -182,48 +190,150 @@ pub async fn download_and_verify(info: &UpdateInfo, dest_dir: &Path) -> Result<P
     Ok(path)
 }
 
+fn find_platform_asset<'a>(assets: &'a [GhAsset], platform_asset: &str) -> Option<&'a GhAsset> {
+    if let Some(exact) = assets.iter().find(|a| a.name == platform_asset) {
+        return Some(exact);
+    }
+    if let Some(prefix) = platform_asset.strip_suffix(".app.zip") {
+        let dmg = format!("{prefix}.dmg");
+        return assets.iter().find(|a| a.name == dmg);
+    }
+    None
+}
+
+/// Given the path to an executable inside a macOS `.app` bundle, returns the `.app` directory.
+pub fn macos_bundle_from_exe_path(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .map(Path::to_path_buf)
+}
+
 #[cfg(not(target_os = "android"))]
-pub fn launch_installer(file: &Path) -> Result<()> {
+pub fn launch_installer(file: &Path) -> Result<InstallOutcome> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new(file)
             .arg("/SILENT")
             .spawn()
             .with_context(|| format!("Failed to launch {}", file.display()))?;
-        Ok(())
+        Ok(InstallOutcome::Launched)
     }
     #[cfg(target_os = "macos")]
     {
-        let staging = std::env::temp_dir().join("rustmius-update-extract");
+        let staging = std::env::temp_dir().join(format!("rustmius-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging)?;
-        let status = std::process::Command::new("ditto")
-            .args(["-x", "-k"])
-            .arg(file)
-            .arg(&staging)
-            .status()
-            .context("Failed to extract Rustmius.app.zip")?;
-        if !status.success() {
-            bail!("ditto failed to extract update");
-        }
-        let extracted = staging.join("Rustmius.app");
-        let target = PathBuf::from("/Applications/Rustmius.app");
-        if extracted.exists() {
-            let _ = std::fs::remove_dir_all(&target);
-            if std::fs::rename(&extracted, &target).is_ok() {
-                let _ = std::process::Command::new("open").arg(&target).spawn();
-                return Ok(());
+
+        let is_dmg = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmg"));
+
+        if is_dmg {
+            let mount_dir = staging.join("dmg-mount");
+            std::fs::create_dir_all(&mount_dir)?;
+            let attach = std::process::Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-quiet", "-mountpoint"])
+                .arg(&mount_dir)
+                .arg(file)
+                .status()
+                .context("Failed to mount update .dmg")?;
+            if !attach.success() {
+                bail!("hdiutil failed to mount update .dmg");
+            }
+            let copy_res = std::process::Command::new("ditto")
+                .arg(mount_dir.join("Rustmius.app"))
+                .arg(staging.join("Rustmius.app"))
+                .status()
+                .context("Failed to copy Rustmius.app from .dmg");
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-quiet"])
+                .arg(&mount_dir)
+                .status();
+            if !copy_res?.success() {
+                bail!("ditto failed to copy Rustmius.app from .dmg");
+            }
+            let _ = std::fs::remove_dir_all(&mount_dir);
+        } else {
+            let status = std::process::Command::new("ditto")
+                .args(["-x", "-k"])
+                .arg(file)
+                .arg(&staging)
+                .status()
+                .context("Failed to extract Rustmius.app.zip")?;
+            if !status.success() {
+                bail!("ditto failed to extract update");
             }
         }
+
+        let extracted = staging.join("Rustmius.app");
+        if !extracted.exists() {
+            let _ = std::process::Command::new("open").arg(&staging).spawn();
+            return Ok(InstallOutcome::Launched);
+        }
+
+        let target = std::env::current_exe()
+            .ok()
+            .and_then(|exe| macos_bundle_from_exe_path(&exe))
+            .unwrap_or_else(|| PathBuf::from("/Applications/Rustmius.app"));
+
+        let target_parent = target
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/Applications"));
+
+        let probe = target_parent.join(format!(".rustmius-update-probe-{}", std::process::id()));
+        let writable = std::fs::write(&probe, b"")
+            .inspect(|_| {
+                let _ = std::fs::remove_file(&probe);
+            })
+            .is_ok();
+
+        if writable {
+            let script = r#"
+pid="$1"; src="$2"; dst="$3"; staging="$4"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+parent="$(dirname "$dst")"
+tmp="$parent/.Rustmius.app.new"
+rm -rf "$tmp"
+if ditto "$src" "$tmp"; then
+    rm -rf "$dst"
+    mv "$tmp" "$dst"
+    xattr -dr com.apple.quarantine "$dst" 2>/dev/null || true
+    open -n "$dst"
+else
+    rm -rf "$tmp"
+    open "$staging"
+fi
+rm -rf "$staging"
+"#;
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script, "rustmius-updater"])
+                .arg(std::process::id().to_string())
+                .arg(&extracted)
+                .arg(&target)
+                .arg(&staging)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .context("Failed to start macOS updater helper")?;
+            return Ok(InstallOutcome::RestartRequired);
+        }
+
         let _ = std::process::Command::new("open").arg(&staging).spawn();
-        Ok(())
+        Ok(InstallOutcome::Launched)
     }
     #[cfg(target_os = "linux")]
     {
         if let Some(parent) = file.parent() {
             let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
         }
-        Ok(())
+        Ok(InstallOutcome::Launched)
     }
 }
 
@@ -256,5 +366,29 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn finds_macos_dmg_fallback_when_app_zip_missing() {
+        let assets = vec![GhAsset {
+            name: "rustmius-macos-aarch64.dmg".into(),
+            browser_download_url: "https://example.com/rustmius-macos-aarch64.dmg".into(),
+        }];
+        let found = find_platform_asset(&assets, "rustmius-macos-aarch64.app.zip");
+        assert_eq!(
+            found.map(|a| a.name.as_str()),
+            Some("rustmius-macos-aarch64.dmg")
+        );
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_from_exe_path() {
+        let exe = Path::new("/Applications/Rustmius.app/Contents/MacOS/rustmius");
+        assert_eq!(
+            macos_bundle_from_exe_path(exe),
+            Some(PathBuf::from("/Applications/Rustmius.app"))
+        );
+        let non_bundle = Path::new("/usr/local/bin/rustmius");
+        assert_eq!(macos_bundle_from_exe_path(non_bundle), None);
     }
 }
