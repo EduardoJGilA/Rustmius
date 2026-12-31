@@ -144,6 +144,22 @@ pub(crate) async fn upload_attachments(
     Ok(typed)
 }
 
+/// Reads an image at a path seen in the terminal, which may start with `~`.
+pub(crate) async fn download_preview(
+    session: &Handle<ClientHandler>,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let sftp = open_sftp(session).await?;
+    let home = sftp.canonicalize(".").await?;
+    let path = match path.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", home.trim_end_matches('/')),
+        None => path.to_string(),
+    };
+    let content = read_preview(&sftp, &path).await;
+    let _ = sftp.close().await;
+    content
+}
+
 pub(crate) async fn read_preview(sftp: &SftpSession, path: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let file = sftp.open(path).await?;
@@ -365,6 +381,13 @@ mod tests {
         assert_eq!(read_preview(&sftp, &paths[0]).await.unwrap(), b"small");
         assert!(read_preview(&sftp, &paths[1]).await.unwrap() == content);
 
+        let name = paths[0].rsplit_once('/').unwrap().1;
+        let from_home = format!("~/.cache/rustmius/{name}");
+        for path in [&paths[0], &from_home] {
+            assert_eq!(download_preview(&session, path).await.unwrap(), b"small");
+        }
+        assert!(download_preview(&session, "~/missing.png").await.is_err());
+
         let (url, server) = serve(sftp.clone(), paths[1].clone(), "video/mp4")
             .await
             .unwrap();
@@ -387,6 +410,34 @@ mod tests {
         assert!(body == content[600_000..601_000]);
         assert!(get("guess", "").await.0.contains("404"));
         server.abort();
+
+        let (dir, name) = paths[1].rsplit_once('/').unwrap();
+        let home = sftp.canonicalize(".").await.unwrap();
+        use crate::core::sftp::remote::resolve;
+        assert_eq!(
+            resolve(&sftp, "~/.cache/rustmius/../rustmius", &home)
+                .await
+                .unwrap(),
+            (dir.to_string(), None)
+        );
+        assert_eq!(
+            resolve(&sftp, &paths[1], &home).await.unwrap(),
+            (dir.to_string(), Some(name.to_string()))
+        );
+        assert!(resolve(&sftp, "/does/not/exist", &home).await.is_err());
+        let results = Arc::new(std::sync::Mutex::new(Default::default()));
+        let request = crate::core::sftp::SearchRequest {
+            root: dir.to_string(),
+            query: name.to_uppercase(),
+            hidden: false,
+            results: Arc::downgrade(&results),
+        };
+        crate::core::sftp::search::search_remote(sftp.clone(), request, ctx.clone()).await;
+        {
+            let results: &crate::core::sftp::SearchResults = &results.lock().unwrap();
+            assert!(results.done && results.hits.len() == 1);
+            assert_eq!(results.hits[0].path, paths[1]);
+        }
 
         for path in &paths {
             sftp.remove_file(path).await.unwrap();

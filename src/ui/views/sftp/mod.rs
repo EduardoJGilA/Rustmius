@@ -7,10 +7,10 @@ mod picker;
 mod preview;
 mod state;
 
-pub use preview::ImagePreview;
+pub use preview::{ImagePreview, render_preview};
 pub use state::{
-    PaneSide, PaneStatus, PaneViewInfo, PanelState, ReuploadChoice, SftpDialog, SftpTransfer,
-    SftpUiState, SftpViewAction, TextEditorState, join_path, parent_path,
+    PaneSide, PaneStatus, PaneViewInfo, PanelSearch, PanelState, ReuploadChoice, SftpDialog,
+    SftpTransfer, SftpUiState, SftpViewAction, TextEditorState, join_path, parent_path,
 };
 
 use crate::i18n::Language;
@@ -414,6 +414,8 @@ fn render_pane(
                 lang,
             ) {
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
+                PanelAction::GoTo(path) => SftpViewAction::GoTo { side, path },
+                PanelAction::Search(query) => SftpViewAction::Search { side, query },
                 PanelAction::Refresh => SftpViewAction::Refresh(side),
                 PanelAction::Preview(entry) => SftpViewAction::Preview { side, entry },
                 PanelAction::OpenTextEditor(entry) => {
@@ -449,6 +451,8 @@ fn render_pane(
                 lang,
             ) {
                 PanelAction::Navigate(path) => SftpViewAction::Navigate { side, path },
+                PanelAction::GoTo(path) => SftpViewAction::GoTo { side, path },
+                PanelAction::Search(query) => SftpViewAction::Search { side, query },
                 PanelAction::Refresh => SftpViewAction::Refresh(side),
                 PanelAction::Preview(entry) => SftpViewAction::Preview { side, entry },
                 PanelAction::OpenTextEditor(entry) => {
@@ -950,6 +954,19 @@ mod tests {
     use super::*;
     use crate::core::sftp::FileEntry;
     use crate::storage::{HostSource, OsKind};
+
+    #[test]
+    fn typed_paths_accept_what_people_paste() {
+        let go = |text: &str| super::state::typed_path(text, "/srv/www");
+        assert_eq!(go("  /etc/nginx\n").unwrap(), "/etc/nginx");
+        assert_eq!(go("'/a b/c'").unwrap(), "/a b/c");
+        assert_eq!(go("/a\\ b/c").unwrap(), "/a b/c");
+        assert_eq!(go("file:///tmp/x").unwrap(), "/tmp/x");
+        assert_eq!(go("~/docs").unwrap(), "~/docs");
+        assert_eq!(go("img/logo.png").unwrap(), "/srv/www/img/logo.png");
+        assert_eq!(go("..").unwrap(), "/srv/www/..");
+        assert_eq!(go("  "), None);
+    }
 
     fn test_entry(name: &str) -> FileEntry {
         FileEntry {

@@ -5,6 +5,7 @@ use super::state::{
     SftpDialog, SftpDragState, SftpUiState, breadcrumb_segments, can_edit_text, can_preview,
     join_path, parent_path, resolve_user_path,
 };
+use super::state::{PanelSearch, typed_path};
 use crate::core::sftp::{FileEntry, SortColumn, entry_kind, format_modified, format_size};
 use crate::i18n::Language;
 use crate::storage::{HostSource, OsKind};
@@ -23,6 +24,8 @@ pub(super) enum PanelBadge<'a> {
 pub(super) enum PanelAction {
     None,
     Navigate(String),
+    GoTo(String),
+    Search(String),
     Refresh,
     Preview(FileEntry),
     OpenTextEditor(FileEntry),
@@ -188,11 +191,19 @@ pub(super) fn render_file_panel(
             egui::TextEdit::singleline(&mut state.filter_query)
                 .frame(egui::Frame::NONE)
                 .font(theme::regular(12.5))
-                .hint_text(&*t!("sftp_filter"))
-                .desired_width(input_rect.width()),
+                .hint_text(&*t!("sftp_filter_hint"))
+                .desired_width(input_rect.width())
+                .min_size(input_rect.size())
+                .align(Align2::LEFT_CENTER),
         );
         if filter_t < 0.2 {
             resp.request_focus();
+        }
+        if resp.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && !state.filter_query.trim().is_empty()
+        {
+            action = PanelAction::Search(state.filter_query.trim().to_string());
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape))
             || (resp.lost_focus() && state.filter_query.trim().is_empty())
@@ -528,42 +539,31 @@ pub(super) fn render_file_panel(
             Stroke::new(1.0, theme::accent()),
             egui::StrokeKind::Inside,
         );
-        let input_rect = Rect::from_min_max(
-            pos2(path_area.left() + 8.0, path_area.top() + 2.0),
-            pos2(path_area.right() - 8.0, path_area.bottom() - 2.0),
+        let closed = render_path_input(
+            ui,
+            path_area.shrink2(vec2(8.0, 2.0)),
+            panel_id.with("path_input"),
+            &mut state.path_draft,
+            &mut state.path_focus_requested,
         );
-        let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
-        let mut out = egui::TextEdit::singleline(&mut state.path_draft)
-            .id(panel_id.with("path_input"))
-            .frame(egui::Frame::NONE)
-            .font(theme::regular(12.5))
-            .hint_text(&*t!("sftp_path_placeholder"))
-            .desired_width(input_rect.width())
-            .show(&mut input_ui);
-        if state.path_focus_requested {
-            out.response.request_focus();
-            let len = state.path_draft.chars().count();
-            out.state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(len),
-                )));
-            out.state.store(ui.ctx(), out.response.id);
-            state.path_focus_requested = false;
-        }
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if enter {
-            let resolved = resolve_user_path(
-                &state.path,
-                state.home_dir.as_deref(),
-                &state.path_draft,
-                is_local,
-            );
-            state.navigate(resolved.clone());
-            action = PanelAction::Navigate(resolved);
-        } else if esc || (out.response.lost_focus() && !enter) {
+        if closed == Some(true) {
+            // Windows paths need their own rules; elsewhere the text may also be a file, quoted,
+            // escaped for a shell or a `file://` address.
+            let typed = if cfg!(windows) && is_local {
+                Some(resolve_user_path(
+                    &state.path,
+                    state.home_dir.as_deref(),
+                    &state.path_draft,
+                    is_local,
+                ))
+            } else {
+                typed_path(&state.path_draft, &state.path)
+            };
+            state.cancel_path_edit();
+            if let Some(path) = typed {
+                action = PanelAction::GoTo(path);
+            }
+        } else if closed.is_some() {
             state.cancel_path_edit();
         }
     } else {
@@ -813,6 +813,15 @@ pub(super) fn render_file_panel(
     let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
     list_ui.set_clip_rect(body_rect);
 
+    // Editing the text or changing folder goes back to the plain list.
+    if state
+        .search
+        .as_ref()
+        .is_some_and(|s| s.root != state.path || s.query != state.filter_query.trim())
+    {
+        state.search = None;
+    }
+
     let has_parent = parent_path(&state.path).is_some();
     let row_h = 42.0;
 
@@ -821,6 +830,16 @@ pub(super) fn render_file_panel(
         .auto_shrink([false, false])
         .show(&mut list_ui, |ui| {
             ui.set_min_width(body_rect.width());
+            if let Some(search) = &state.search {
+                if let Some(path) = render_search_results(ui, body_rect.width(), search) {
+                    action = PanelAction::GoTo(path);
+                }
+                return;
+            }
+            let query = state.filter_query.trim();
+            if !query.is_empty() && render_search_offer(ui, body_rect.width(), query) {
+                action = PanelAction::Search(query.to_string());
+            }
             let mut parent_clicked = false;
             if has_parent {
                 let (row_rect, resp) =
@@ -875,7 +894,7 @@ pub(super) fn render_file_panel(
             }
 
             let visible: Vec<FileEntry> = state.visible_entries().into_iter().cloned().collect();
-            if !state.loading && visible.is_empty() {
+            if !state.loading && visible.is_empty() && state.filter_query.trim().is_empty() {
                 ui.add_space(24.0);
                 ui.centered_and_justified(|ui| {
                     ui.add(
@@ -897,6 +916,13 @@ pub(super) fn render_file_panel(
             for entry in &visible {
                 let (row_rect, resp) =
                     ui.allocate_exact_size(vec2(body_rect.width(), row_h), Sense::click_and_drag());
+                if state.reveal
+                    && !state.loading
+                    && state.selected.as_deref() == Some(entry.name.as_str())
+                {
+                    state.reveal = false;
+                    ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+                }
                 if !ui.is_rect_visible(row_rect) {
                     continue;
                 }
@@ -1111,4 +1137,201 @@ pub(super) fn render_file_panel(
         });
 
     action
+}
+
+/// The path as editable text. When it closes, returns whether that was by pressing Enter.
+fn render_path_input(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    draft: &mut String,
+    focus_requested: &mut bool,
+) -> Option<bool> {
+    let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let mut output = egui::TextEdit::singleline(draft)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .font(theme::regular(12.5))
+        .hint_text(&*t!("sftp_path_placeholder"))
+        .desired_width(rect.width())
+        .min_size(rect.size())
+        .align(Align2::LEFT_CENTER)
+        .show(&mut input_ui);
+    if std::mem::take(focus_requested) {
+        output.response.request_focus();
+        // Selected, so pasting replaces it.
+        let all = egui::text::CCursorRange::select_all(&output.galley);
+        output.state.cursor.set_char_range(Some(all));
+        output.state.store(ui.ctx(), id);
+        return None;
+    }
+    // Not `response.has_focus()`: that is false while the window is in the background, and
+    // people leave it to copy the path they want to paste here.
+    if ui.memory(|m| m.has_focus(id)) {
+        return None;
+    }
+    Some(ui.input(|i| i.key_pressed(egui::Key::Enter)))
+}
+
+const SEARCH_ROW_H: f32 = 42.0;
+
+/// The first row while filtering, because Enter alone would be hard to discover.
+fn render_search_offer(ui: &mut Ui, width: f32, query: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, SEARCH_ROW_H), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 0.0, theme::shade(10));
+    }
+    icons::paint(
+        p,
+        pos2(rect.left() + 24.0, rect.center().y),
+        regular::SEARCH,
+        16.0,
+        theme::accent(),
+        IconStyle::Regular,
+    );
+    p.with_clip_rect(rect.shrink2(vec2(12.0, 0.0))).text(
+        pos2(rect.left() + 44.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        t!("sftp_search_offer", query = query),
+        theme::regular(13.0),
+        theme::accent(),
+    );
+    resp.clicked()
+}
+
+/// Returns the path of the result that was clicked.
+fn render_search_results(ui: &mut Ui, width: f32, search: &PanelSearch) -> Option<String> {
+    let results = search.results.lock().unwrap_or_else(|e| e.into_inner());
+    let count = results.hits.len();
+    let status = match (results.done, count) {
+        (false, _) => t!("sftp_search_running", count = count),
+        (true, 0) => t!("sftp_search_none", query = search.query),
+        (true, _) if results.truncated => t!("sftp_search_many", count = count),
+        (true, _) => t!("sftp_search_done", count = count),
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        status,
+        theme::regular(12.0),
+        theme::text_muted(),
+    );
+
+    let mut open = None;
+    for hit in &results.hits {
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, SEARCH_ROW_H), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(&hit.path);
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        if resp.hovered() {
+            p.rect_filled(rect, 0.0, theme::shade(10));
+        }
+        let (glyph, color, style) = if hit.is_dir {
+            (fill::FOLDER_SIMPLE, FOLDER_BLUE, IconStyle::Fill)
+        } else {
+            (regular::FILE, theme::text_muted(), IconStyle::Regular)
+        };
+        icons::paint(
+            &p,
+            pos2(rect.left() + 24.0, rect.center().y),
+            glyph,
+            18.0,
+            color,
+            style,
+        );
+        let x = rect.left() + 44.0;
+        p.text(
+            pos2(x, rect.center().y - 8.0),
+            Align2::LEFT_CENTER,
+            &hit.name,
+            theme::regular(13.0),
+            theme::text_primary(),
+        );
+        let below = hit.path.strip_prefix(&search.root).unwrap_or(&hit.path);
+        let below = below.strip_suffix(&hit.name).unwrap_or(below);
+        p.text(
+            pos2(x, rect.center().y + 9.0),
+            Align2::LEFT_CENTER,
+            format!("./{}", below.trim_matches(['/', '\\'])),
+            theme::regular(11.0),
+            theme::text_muted(),
+        );
+        if resp.clicked() {
+            open = Some(hit.path.clone());
+        }
+    }
+    open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    fn frame(
+        ctx: &egui::Context,
+        draft: &mut String,
+        focus: &mut bool,
+        focused: bool,
+        events: Vec<Event>,
+    ) -> Option<bool> {
+        let input = egui::RawInput {
+            focused,
+            events,
+            ..Default::default()
+        };
+        let mut closed = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 26.0));
+            closed = closed.or(render_path_input(
+                ui,
+                rect,
+                Id::unique("path"),
+                draft,
+                focus,
+            ));
+        });
+        output.textures_delta.clear();
+        closed
+    }
+
+    fn press(key: Key) -> Vec<Event> {
+        vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn path_field_survives_leaving_the_window_and_opens_what_is_pasted() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        for (key, entered) in [(Key::Enter, true), (Key::Escape, false)] {
+            let mut draft = "/home/me".to_string();
+            let mut focus = true;
+            for focused in [true, true, false, false, true] {
+                assert_eq!(frame(&ctx, &mut draft, &mut focus, focused, vec![]), None);
+            }
+            frame(
+                &ctx,
+                &mut draft,
+                &mut focus,
+                true,
+                vec![Event::Paste("/etc/nginx".into())],
+            );
+            assert_eq!(draft, "/etc/nginx");
+            let closed = frame(&ctx, &mut draft, &mut focus, true, press(key));
+            assert_eq!(closed, Some(entered));
+        }
+    }
 }

@@ -11,7 +11,7 @@ use crate::core::monitor::{MonitorCommand, MonitorEvent, MonitorHandle, spawn_mo
 use crate::core::serial::{SerialConfig, SerialEvent, SerialSession, spawn_serial_session};
 use crate::core::ssh::{AttachEvent, SshCommand, SshEvent, SshSession, spawn_ssh_session};
 use crate::core::term_theme;
-use crate::core::terminal::{TermEvent, TerminalState};
+use crate::core::terminal::{TermEvent, TerminalState, cd_command, paste_bytes};
 use crate::storage::gist_sync::{SyncConfig, load_sync_config};
 use crate::storage::jump::resolve_target;
 use crate::storage::known_hosts::KnownHostEntry;
@@ -42,7 +42,9 @@ use crate::ui::views::hosts::{HostModalAction, HostModalState, render_host_panel
 use crate::ui::views::hosts::{SerialModalAction, SerialModalState, render_serial_panel};
 use crate::ui::views::logs::{LogCategory, LogLevel, LogsAction, LogsState, render_logs_view};
 use crate::ui::views::server_tools::{MonitorPanelAction, MonitorPanelState, render_monitor_panel};
-use crate::ui::views::sftp::{PaneViewInfo, SftpViewAction, render_sftp_view};
+use crate::ui::views::sftp::{
+    ImagePreview, PaneSide, PaneViewInfo, SftpViewAction, render_preview, render_sftp_view,
+};
 use crate::ui::views::terminal::attach::{AttachNotice, render_notice};
 use crate::ui::views::terminal::bar::{TERM_BAR_H, TermBarAction, render_terminal_bar};
 use crate::ui::views::terminal::history_popover::{
@@ -52,7 +54,7 @@ use crate::ui::views::terminal::search::{TerminalSearch, render_search};
 use crate::ui::views::terminal::snippets_popover::{
     TermSnippetsAction, render_terminal_snippets_popover,
 };
-use crate::ui::views::terminal::{estimate_terminal_grid, render_terminal};
+use crate::ui::views::terminal::{PathAction, estimate_terminal_grid, render_terminal};
 use anyhow::Context;
 use chrono::Utc;
 use egui::{Align2, CursorIcon, ResizeDirection, ViewportCommand};
@@ -101,6 +103,11 @@ enum SessionTransport {
         cmd_tx: mpsc::UnboundedSender<SshCommand>,
         cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
     },
+}
+
+/// Tells apart the same path in two terminals.
+fn preview_key(tab: Uuid, path: &str) -> String {
+    format!("{tab}:{path}")
 }
 
 struct TerminalTab {
@@ -232,6 +239,8 @@ pub struct RustmiusApp {
     os_known_hosts_cache: Option<Vec<KnownHostEntry>>,
     pending_credentials: std::collections::VecDeque<PendingCredential>,
     sftp: SftpTabState,
+    /// Image opened from a terminal.
+    terminal_preview: Option<ImagePreview>,
     forwards: forwards::ForwardsState,
     snippets: crate::ui::views::snippets::SnippetsState,
     logs: LogsState,
@@ -393,6 +402,7 @@ impl RustmiusApp {
             os_known_hosts_cache: None,
             pending_credentials: std::collections::VecDeque::new(),
             sftp: SftpTabState::new(),
+            terminal_preview: None,
             forwards: Default::default(),
             snippets: Default::default(),
             logs: LogsState::default(),
@@ -561,6 +571,10 @@ impl RustmiusApp {
 
     /// Opens a shell of this computer in a new tab.
     fn open_local_terminal(&mut self, ctx: &egui::Context) {
+        self.open_local_terminal_in(None, ctx);
+    }
+
+    fn open_local_terminal_in(&mut self, dir: Option<PathBuf>, ctx: &egui::Context) {
         let content_size = ctx.content_rect().size();
         let avail = egui::vec2(content_size.x, (content_size.y - 40.0).max(100.0));
         let (cols, rows) = estimate_terminal_grid(ctx, self.app_settings.text_size, avail);
@@ -573,7 +587,7 @@ impl RustmiusApp {
         };
         let name = shell.name.clone();
         let session =
-            local_shell::spawn_local_shell(self.rt.handle(), shell, cols, rows, repaint(ctx));
+            local_shell::spawn_local_shell(self.rt.handle(), shell, dir, cols, rows, repaint(ctx));
         let id = Uuid::new_v4();
         self.tabs.push(TerminalTab {
             id,
@@ -605,6 +619,73 @@ impl RustmiusApp {
             guest_room_state: None,
         });
         self.active = ActiveTab::Session(id);
+    }
+
+    /// Opens a new terminal in a folder, or in the one of a file. No host means this computer.
+    fn open_terminal_at(&mut self, host: Option<Host>, path: &str, ctx: &egui::Context) {
+        let Some(host) = host else {
+            let dir = sftp::resolve_local(path).map(|(dir, _)| PathBuf::from(dir));
+            if let Err(e) = &dir {
+                let message = format!("{path}: {e}");
+                let title = t!("local_terminal");
+                self.logs
+                    .push(LogCategory::Local, LogLevel::Error, title, message);
+            }
+            self.open_local_terminal_in(dir.ok(), ctx);
+            return;
+        };
+        let cd = cd_command(path, host.os == OsKind::Windows);
+        self.connect_host(host, ctx);
+        // Waits in the channel until the shell is there.
+        if let Some(cd) = cd
+            && let Some(tab) = self.tabs.last()
+            && let SessionTransport::Ssh(ssh) = &tab.transport
+        {
+            let _ = ssh
+                .cmd_tx
+                .send(SshCommand::Data(format!("{cd}\r").into_bytes()));
+        }
+    }
+
+    fn handle_path_action(&mut self, tab: Uuid, action: PathAction, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab) else {
+            return;
+        };
+        let host = tab.reconnect_to.clone();
+        match action {
+            PathAction::Preview(path) => {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+                let mut preview =
+                    ImagePreview::new(PaneSide::Left, preview_key(tab.id, &path), name, 0, 1);
+                if tab.is_local {
+                    preview.load(ctx, move || {
+                        let (dir, name) = sftp::resolve_local(&path)?;
+                        Ok(std::fs::read(
+                            PathBuf::from(dir).join(name.unwrap_or_default()),
+                        )?)
+                    });
+                } else if let SessionTransport::Ssh(ssh) = &tab.transport {
+                    let _ = ssh.cmd_tx.send(SshCommand::Preview(path));
+                }
+                self.terminal_preview = Some(preview);
+                // Otherwise the Escape that closes it would also reach the program.
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
+            PathAction::OpenSftp(path) => self.open_path_in_sftp(host, path, ctx),
+            PathAction::OpenTerminal(path) => self.open_terminal_at(host, &path, ctx),
+            PathAction::InsertCd(path) => {
+                if let Some(cd) = cd_command(&path, tab.os == OsKind::Windows)
+                    && let SessionTransport::Ssh(ssh) = &tab.transport
+                {
+                    let bytes = paste_bytes(&cd, tab.terminal.is_bracketed_paste());
+                    let _ = ssh.cmd_tx.send(SshCommand::Data(bytes));
+                }
+            }
+        }
     }
 
     fn render_join_request_modal(&mut self, ctx: &egui::Context) {
@@ -1430,6 +1511,16 @@ impl RustmiusApp {
                                     .as_bytes(),
                                 );
                             }
+                            SshEvent::Preview { path, content } => {
+                                if let Some(preview) = &mut self.terminal_preview
+                                    && preview.path == preview_key(tab.id, &path)
+                                {
+                                    match content {
+                                        Ok(bytes) => preview.load(ctx, move || Ok(bytes)),
+                                        Err(e) => preview.fail(e),
+                                    }
+                                }
+                            }
                             SshEvent::Attach(event) => {
                                 tab.attach_notice = match event {
                                     AttachEvent::Started => Some(AttachNotice::Sending),
@@ -1469,7 +1560,9 @@ impl RustmiusApp {
                         match cmd {
                             SshCommand::Data(bytes) => session.send_bytes(bytes),
                             SshCommand::Close => session.close(),
-                            SshCommand::Resize { .. } | SshCommand::Attach(_) => {}
+                            SshCommand::Resize { .. }
+                            | SshCommand::Attach(_)
+                            | SshCommand::Preview(_) => {}
                         }
                     }
                     while let Ok(evt) = session.evt_rx.try_recv() {
@@ -2054,6 +2147,8 @@ impl eframe::App for RustmiusApp {
         let mut close_tab_id: Option<Uuid> = None;
         let mut reconnect_tab_id: Option<Uuid> = None;
         let mut open_sftp_host: Option<Host> = None;
+        let mut open_sftp_cwd: Option<String> = None;
+        let mut path_action: Option<(Uuid, PathAction)> = None;
         let mut toggle_monitor_req: Option<(Uuid, Host)> = None;
         let mut open_snippets_nav = false;
         let mut insert_snippet: Option<(Uuid, Uuid)> = None;
@@ -2190,7 +2285,7 @@ impl eframe::App for RustmiusApp {
                                         })
                                         .unwrap_or(crate::core::multiplayer::ShareMode::Ro)
                                         == crate::core::multiplayer::ShareMode::Ro;
-                                if let Some((cols, rows)) = render_terminal(
+                                let output = render_terminal(
                                     ui,
                                     &mut tab.terminal,
                                     cmd_tx,
@@ -2208,9 +2303,16 @@ impl eframe::App for RustmiusApp {
                                         && tab.search.is_none()
                                         && self.term_snippets_open != Some(tab.id)
                                         && self.term_history.open_for != Some(tab.id)
-                                        && !self.command_palette.open,
+                                        && !self.command_palette.open
+                                        && self.terminal_preview.is_none(),
                                     tab.reconnect_to.is_some() && tab.state.is_connected(),
-                                ) && let Some(host) = &tab.share_host
+                                    tab.reconnect_to.is_some() || tab.is_local,
+                                );
+                                if let Some(action) = output.path_action {
+                                    path_action = Some((tab.id, action));
+                                }
+                                if let Some((cols, rows)) = output.resized
+                                    && let Some(host) = &tab.share_host
                                 {
                                     host.broadcast_resize(cols as u32, rows as u32);
                                 }
@@ -2233,6 +2335,7 @@ impl eframe::App for RustmiusApp {
                             ) {
                                 TermBarAction::OpenSftp => {
                                     open_sftp_host = tab.reconnect_to.clone();
+                                    open_sftp_cwd = tab.terminal.cwd().map(str::to_owned);
                                 }
                                 TermBarAction::ToggleMonitor => {
                                     if let Some(host) = tab.reconnect_to.clone() {
@@ -2349,8 +2452,8 @@ impl eframe::App for RustmiusApp {
                     }
                 }
                 ActiveTab::Sftp => {
-                    let left_bm = self.sftp_bookmarks_for(crate::ui::views::sftp::PaneSide::Left);
-                    let right_bm = self.sftp_bookmarks_for(crate::ui::views::sftp::PaneSide::Right);
+                    let left_bm = self.sftp_bookmarks_for(PaneSide::Left);
+                    let right_bm = self.sftp_bookmarks_for(PaneSide::Right);
                     let left_info = PaneViewInfo {
                         status: &self.sftp.left.status,
                         title: &self.sftp.left.title,
@@ -2514,7 +2617,14 @@ impl eframe::App for RustmiusApp {
         self.handle_host_action(host_action, ctx);
         self.handle_sftp_action(sftp_action, ctx);
         if let Some(host) = open_sftp_host {
-            self.open_host_in_sftp(host, ctx);
+            match open_sftp_cwd {
+                Some(cwd) => self.open_path_in_sftp(Some(host), cwd, ctx),
+                None => self.open_host_in_sftp(host, ctx),
+            }
+        }
+        render_preview(ctx, &mut self.terminal_preview);
+        if let Some((tab_id, action)) = path_action {
+            self.handle_path_action(tab_id, action, ctx);
         }
         if let Some((tab_id, host)) = toggle_monitor_req {
             self.toggle_monitor(tab_id, host, ctx);

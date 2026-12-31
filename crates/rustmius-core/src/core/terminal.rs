@@ -43,12 +43,53 @@ pub struct DetectedLink {
     pub segments: Vec<(usize, usize, usize)>,
 }
 
+/// Finds `ESC ] 7 ; file://host/folder`, which the terminal library ignores.
+#[derive(Default)]
+struct Osc7 {
+    /// The sequence read so far: it may arrive in pieces.
+    seen: Vec<u8>,
+}
+
+impl Osc7 {
+    const PREFIX: &[u8] = b"\x1b]7;";
+    const MAX_LEN: usize = 8192;
+
+    /// Returns the last folder announced in `bytes`.
+    fn advance(&mut self, bytes: &[u8]) -> Option<String> {
+        let mut cwd = None;
+        for &b in bytes {
+            if self.seen.len() >= Self::PREFIX.len() {
+                if matches!(b, 0x07 | 0x1b) {
+                    let url = std::str::from_utf8(&self.seen[Self::PREFIX.len()..]);
+                    cwd = url.ok().and_then(path_from_file_url).or(cwd);
+                } else if self.seen.len() < Self::MAX_LEN {
+                    self.seen.push(b);
+                    continue;
+                }
+                self.seen.clear();
+            }
+            if Self::PREFIX[self.seen.len()] != b {
+                self.seen.clear();
+            }
+            if Self::PREFIX[self.seen.len()] == b {
+                self.seen.push(b);
+            }
+        }
+        cwd
+    }
+}
+
 pub struct TerminalState {
     term: Term<TermEventListener>,
     listener: TermEventListener,
     processor: Processor,
     cols: usize,
     rows: usize,
+    /// Folder of the shell, as announced by its prompt.
+    cwd: Option<String>,
+    /// Whether it came from OSC 7, which is exact, while titles may shorten it.
+    cwd_exact: bool,
+    osc7: Osc7,
 }
 
 impl TerminalState {
@@ -63,19 +104,34 @@ impl TerminalState {
             processor: Processor::new(),
             cols: cols.max(1),
             rows: rows.max(1),
+            cwd: None,
+            cwd_exact: false,
+            osc7: Osc7::default(),
         }
     }
 
-    pub fn drain_events(&self) -> Vec<TermEvent> {
-        if let Ok(mut guard) = self.listener.events.lock() {
-            std::mem::take(&mut *guard)
-        } else {
-            Vec::new()
+    pub fn drain_events(&mut self) -> Vec<TermEvent> {
+        let events = match self.listener.events.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => Vec::new(),
+        };
+        for event in &events {
+            if !self.cwd_exact
+                && let TermEvent::Title(title) = event
+                && let Some(cwd) = cwd_from_title(title)
+            {
+                self.cwd = Some(cwd);
+            }
         }
+        events
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
         self.processor.advance(&mut self.term, bytes);
+        if let Some(cwd) = self.osc7.advance(bytes) {
+            self.cwd = Some(cwd);
+            self.cwd_exact = true;
+        }
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) -> bool {
@@ -99,9 +155,17 @@ impl TerminalState {
     /// Undoes what a full-screen program (vim, tmux...) leaves on when its connection drops:
     /// alternate screen, mouse capture, bracketed paste, keypad modes, scroll region, colours.
     pub fn leave_program_modes(&mut self) {
+        // The next shell starts somewhere else.
+        self.cwd = None;
+        self.cwd_exact = false;
         self.feed_bytes(
             b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b7\x1b[r\x1b8\x1b[?25h\x1b[0m",
         );
+    }
+
+    /// Folder the shell is in, if its prompt announces it.
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
     }
 
     pub fn scroll_display(&mut self, lines: i32) {
@@ -344,6 +408,68 @@ impl TerminalState {
         }
 
         // 2. Plain-text URL across wrapped logical lines
+        let (text, cell_map, target_idx) = self.logical_line(col, row)?;
+        for (char_start, char_end, url) in find_urls_in_line(&text) {
+            if target_idx >= char_start && target_idx < char_end {
+                let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+                for &(r, c) in &cell_map[char_start..char_end] {
+                    if let Some(last) = segments.last_mut()
+                        && last.0 == r
+                        && last.2 + 1 == c
+                    {
+                        last.2 = c;
+                    } else {
+                        segments.push((r, c, c));
+                    }
+                }
+                return Some(DetectedLink { url, segments });
+            }
+        }
+
+        None
+    }
+
+    /// The file path at a visible cell: a selection over it, a `file://` link, or plain text.
+    /// Relative ones are completed with the folder of the shell when it is known.
+    pub fn path_at(&self, col: usize, row: usize) -> Option<String> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        // Selecting is how to pick a path with spaces.
+        let point = self.screen_to_point(col, row);
+        let selected = self.term.selection.as_ref();
+        if selected
+            .and_then(|s| s.to_range(&self.term))
+            .is_some_and(|range| range.contains(point))
+            && let Some(text) = self.selection_text()
+            && let text = text.trim()
+            && text.contains(['/', '\\', '~'])
+            && !text.contains("://")
+            && !text.contains(char::is_control)
+        {
+            return Some(self.complete_path(text));
+        }
+        if let Some(link) = self.link_at(col, row) {
+            return path_from_file_url(&link.url);
+        }
+        let (text, _, target) = self.logical_line(col, row)?;
+        find_path_at(&text, target).map(|path| self.complete_path(&path))
+    }
+
+    fn complete_path(&self, path: &str) -> String {
+        let absolute = path.starts_with(['/', '~', '\\']) || path.as_bytes().get(1) == Some(&b':');
+        match &self.cwd {
+            Some(cwd) if !absolute => format!("{}/{path}", cwd.trim_end_matches('/')),
+            _ => path.to_string(),
+        }
+    }
+
+    /// The text of the line at a visible cell, joining the rows it wraps over, with the cell of
+    /// each character and the index of the one asked for.
+    #[allow(clippy::type_complexity)]
+    fn logical_line(&self, col: usize, row: usize) -> Option<(String, Vec<(usize, usize)>, usize)> {
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
         let last_col = Column(self.cols - 1);
         let mut start_row = row;
         while start_row > 0 {
@@ -388,25 +514,7 @@ impl TerminalState {
             }
         }
 
-        let target_idx = target_char_idx?;
-        for (char_start, char_end, url) in find_urls_in_line(&text) {
-            if target_idx >= char_start && target_idx < char_end {
-                let mut segments: Vec<(usize, usize, usize)> = Vec::new();
-                for &(r, c) in &cell_map[char_start..char_end] {
-                    if let Some(last) = segments.last_mut()
-                        && last.0 == r
-                        && last.2 + 1 == c
-                    {
-                        last.2 = c;
-                    } else {
-                        segments.push((r, c, c));
-                    }
-                }
-                return Some(DetectedLink { url, segments });
-            }
-        }
-
-        None
+        Some((text, cell_map, target_char_idx?))
     }
 }
 
@@ -530,6 +638,106 @@ fn find_urls_in_line(line: &str) -> Vec<(usize, usize, String)> {
     }
 
     results
+}
+
+/// The folder in the usual `user@host: ~/folder` title. Programs set other titles, such as Claude
+/// Code, and those leave the folder they were started from.
+fn cwd_from_title(title: &str) -> Option<String> {
+    let (_, rest) = title.split_once('@')?;
+    let cwd = rest.split_once(':')?.1.trim();
+    (cwd.starts_with(['/', '~']) && !cwd.contains(char::is_control)).then(|| cwd.to_string())
+}
+
+/// The local part of a `file://host/path` URL, decoded.
+fn path_from_file_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let encoded = rest[rest.find('/')?..].split(['#', '?']).next()?.as_bytes();
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        let hex = (encoded[i] == b'%')
+            .then(|| encoded.get(i + 1..i + 3))
+            .flatten()
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        bytes.push(hex.unwrap_or(encoded[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    // file:///C:/folder
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].to_string(),
+        _ => path,
+    };
+    (!path.contains(char::is_control)).then_some(path)
+}
+
+/// The path around a character, without the `:line:column` that compilers and Claude Code add.
+// ponytail: stops at spaces and brackets; selecting the text covers those paths.
+fn find_path_at(line: &str, target: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let is_path = |c: &char| c.is_alphanumeric() || "/\\~._-+@%#".contains(*c);
+    if !is_path(chars.get(target)?) {
+        return None;
+    }
+    let mut start = target;
+    while start > 0 && is_path(&chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = target + 1;
+    while end < chars.len() && is_path(&chars[end]) {
+        end += 1;
+    }
+    // C:\folder, but not the `host:/folder` of scp.
+    let drive = start >= 2
+        && chars[start - 1] == ':'
+        && chars[start - 2].is_ascii_alphabetic()
+        && (start == 2 || !is_path(&chars[start - 3]))
+        && matches!(chars[start], '/' | '\\');
+    if drive {
+        start -= 2;
+    }
+    let mut path: String = chars[start..end].iter().collect();
+    while path.ends_with('.') && !path.ends_with("/.") && !path.ends_with("/..") {
+        path.pop();
+    }
+    let rooted = drive || path.starts_with(['/', '~']);
+    let named = path.contains(char::is_alphabetic);
+    let valid = path == "~" || (path.contains('/') || drive) && path.len() > 1 && (rooted || named);
+    valid.then_some(path)
+}
+
+/// Command that enters a folder, or the one of a file, in the shell of the given system.
+/// Paths come from the output of programs, so nothing in them may run.
+pub fn cd_command(path: &str, windows: bool) -> Option<String> {
+    if path.contains(char::is_control) {
+        return None;
+    }
+    if windows {
+        // cmd and PowerShell share only the double quotes, where these are still special.
+        return (!path.contains(['"', '$', '`', '%', '!'])).then(|| format!("cd \"{path}\""));
+    }
+    let quote = |path: &str| {
+        let (home, rest) = match path.strip_prefix("~/") {
+            Some(rest) => ("~/", rest),
+            None if path == "~" => ("~", ""),
+            None => ("", path),
+        };
+        if rest.is_empty() {
+            return home.to_string();
+        }
+        format!("{home}'{}'", rest.replace('\'', r"'\''"))
+    };
+    let parent = match path.trim_end_matches('/').rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+        None => return Some(format!("cd -- {}", quote(path))),
+    };
+    Some(format!(
+        "cd -- {} 2>/dev/null || cd -- {}",
+        quote(path),
+        quote(parent)
+    ))
 }
 
 /// Encodes text as a paste, so multi-line text is not executed line by line when supported.
@@ -710,6 +918,77 @@ mod tests {
         assert_eq!(link_row0.url, "https://example.com/very/long/path/here");
         assert_eq!(link_row0, link_row1);
         assert!(link_row0.segments.len() >= 2);
+    }
+
+    #[test]
+    fn finds_paths_under_the_pointer() {
+        let mut term = TerminalState::new(60, 6);
+        term.feed_bytes(b"Update(src/app/mod.rs:12:3)\r\nsee /etc/hosts. or 24/7\r\n");
+        term.feed_bytes(b"https://a.b/etc/x host:/srv/www C:\\Users\\me\r\n");
+        term.feed_bytes(b"\x1b]8;;file://box/tmp/a%20b\x1b\\link\x1b]8;;\x1b\\");
+        let path = |term: &TerminalState, col, row| term.path_at(col, row);
+        assert_eq!(path(&term, 10, 0).as_deref(), Some("src/app/mod.rs"));
+        assert_eq!(path(&term, 6, 1).as_deref(), Some("/etc/hosts"));
+        assert_eq!(path(&term, 20, 1), None);
+        assert_eq!(path(&term, 13, 2), None);
+        assert_eq!(path(&term, 25, 2).as_deref(), Some("/srv/www"));
+        assert_eq!(path(&term, 38, 2).as_deref(), Some(r"C:\Users\me"));
+        assert_eq!(path(&term, 1, 3).as_deref(), Some("/tmp/a b"));
+
+        // The prompt says where the shell is, and the title of Claude Code does not undo it.
+        term.feed_bytes(b"\x1b]0;me@box: ~/code\x07\x1b]0;Claude: fixing /tmp\x07");
+        term.drain_events();
+        assert_eq!(path(&term, 10, 0).as_deref(), Some("~/code/src/app/mod.rs"));
+        assert_eq!(path(&term, 6, 1).as_deref(), Some("/etc/hosts"));
+    }
+
+    #[test]
+    fn follows_the_folder_announced_by_the_shell() {
+        let mut term = TerminalState::new(40, 2);
+        term.feed_bytes(b"\x1b]0;me@box: ~/old\x07");
+        term.drain_events();
+        assert_eq!(term.cwd(), Some("~/old"));
+        // In pieces, and after an escape that starts nothing.
+        term.feed_bytes(b"a.png\x1b\x1b]7;file://box/srv/my");
+        term.feed_bytes(b"%20app\x1b\\");
+        assert_eq!(term.cwd(), Some("/srv/my app"));
+        assert_eq!(term.path_at(1, 0), None);
+        term.feed_bytes(b"\r\x1b[Kimg/a.png");
+        assert_eq!(term.path_at(1, 0).as_deref(), Some("/srv/my app/img/a.png"));
+        // Titles may shorten the folder, and other sequences are not one.
+        term.feed_bytes(b"\x1b]0;me@box: ~/x\x07\x1b]77;file://box/no\x07\x1b]7;junk\x07");
+        term.drain_events();
+        assert_eq!(term.cwd(), Some("/srv/my app"));
+        term.feed_bytes(b"\x1b]7;file:///a\x07\x1b]7;file:///b\x07");
+        assert_eq!(term.cwd(), Some("/b"));
+        term.leave_program_modes();
+        assert_eq!(term.cwd(), None);
+    }
+
+    #[test]
+    fn a_selection_picks_a_path_with_spaces() {
+        let mut term = TerminalState::new(40, 2);
+        term.feed_bytes(b"/srv/my files/a.txt");
+        term.start_selection(0, 0);
+        term.update_selection(18, 0);
+        assert_eq!(term.path_at(8, 0).as_deref(), Some("/srv/my files/a.txt"));
+    }
+
+    #[test]
+    fn cd_never_runs_what_a_path_contains() {
+        let cd = |path| cd_command(path, false);
+        assert_eq!(
+            cd("~/a/$(x)").as_deref(),
+            Some("cd -- ~/'a/$(x)' 2>/dev/null || cd -- ~/'a'")
+        );
+        assert_eq!(
+            cd("/it's").as_deref(),
+            Some(r"cd -- '/it'\''s' 2>/dev/null || cd -- '/'")
+        );
+        assert_eq!(cd("~").as_deref(), Some("cd -- ~"));
+        assert_eq!(cd("/a\nreboot"), None);
+        assert_eq!(cd_command("C:/a", true).as_deref(), Some("cd \"C:/a\""));
+        assert_eq!(cd_command("C:/$(x)", true), None);
     }
 
     #[test]

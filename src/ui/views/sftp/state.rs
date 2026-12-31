@@ -1,11 +1,12 @@
 //! State types and path/permission helpers for the two-panel SFTP UI.
 
 use super::preview::ImagePreview;
-use crate::core::sftp::{FileEntry, SortColumn, default_local_dir, sort_entries};
+use crate::core::sftp::{FileEntry, SearchResults, SortColumn, default_local_dir, sort_entries};
 use crate::storage::{Host, HostSource, OsKind};
 use egui::{Color32, Pos2, Rect};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 pub(super) const FOLDER_BLUE: Color32 = Color32::from_rgb(0x4A, 0xA8, 0xEA);
 
@@ -22,6 +23,14 @@ impl PaneSide {
             PaneSide::Right => PaneSide::Left,
         }
     }
+}
+
+/// A search by name below a folder. Dropping it stops the search.
+#[derive(Debug, Clone)]
+pub struct PanelSearch {
+    pub root: String,
+    pub query: String,
+    pub results: Arc<Mutex<SearchResults>>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +50,9 @@ pub struct PanelState {
     pub show_hidden: bool,
     pub filter_open: bool,
     pub filter_query: String,
+    pub search: Option<PanelSearch>,
+    /// Scroll to the selected entry once it is listed.
+    pub reveal: bool,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -63,6 +75,8 @@ impl PanelState {
             show_hidden: false,
             filter_open: false,
             filter_query: String::new(),
+            search: None,
+            reveal: false,
             loading: false,
             error: None,
         }
@@ -98,6 +112,21 @@ impl PanelState {
         self.selected = None;
         self.selected_items.clear();
         self.error = None;
+    }
+
+    /// Shows a folder the user went straight to, pointing at one of its files.
+    pub fn arrive(&mut self, dir: String, select: Option<String>) {
+        self.navigate(dir);
+        self.error = None;
+        self.search = None;
+        self.filter_open = false;
+        self.filter_query.clear();
+        if let Some(name) = select {
+            self.show_hidden |= name.starts_with('.');
+            self.selected_items = HashSet::from([name.clone()]);
+            self.selected = Some(name);
+            self.reveal = true;
+        }
     }
 
     pub fn back(&mut self) -> Option<String> {
@@ -469,8 +498,22 @@ pub enum SftpViewAction {
         side: PaneSide,
         path: String,
     },
+    /// Opens a typed path, or the folder of a file.
+    GoTo {
+        side: PaneSide,
+        path: String,
+    },
+    Search {
+        side: PaneSide,
+        query: String,
+    },
     Refresh(PaneSide),
     OpenTerminal(PaneSide),
+    /// Opens a new terminal in a folder.
+    OpenTerminalAt {
+        side: PaneSide,
+        path: String,
+    },
     SelectLocal(PaneSide),
     SelectHost {
         side: PaneSide,
@@ -601,6 +644,35 @@ pub fn join_path(base: &str, child: &str) -> String {
         let trimmed = base.trim_end_matches('/');
         format!("{trimmed}/{child}")
     }
+}
+
+/// Turns what was typed or pasted in the path bar into a path: it may be quoted, escaped for a
+/// shell, or relative to the open folder. `None` if there is nothing to open.
+pub(super) fn typed_path(input: &str, base: &str) -> Option<String> {
+    let mut text = input.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = text.strip_prefix(quote).and_then(|t| t.strip_suffix(quote)) {
+            text = inner;
+        }
+    }
+    let text = text.strip_prefix("file://").unwrap_or(text);
+    let text = if text.contains('/') {
+        text.replace("\\ ", " ")
+    } else {
+        text.to_string()
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let complete = text == "~"
+        || text.starts_with("~/")
+        || text.starts_with('/')
+        || std::path::Path::new(&text).is_absolute();
+    Some(if complete {
+        text
+    } else {
+        join_path(base, &text)
+    })
 }
 
 pub fn parent_path(path: &str) -> Option<String> {

@@ -39,11 +39,12 @@ impl LocalShell {
         self.program.to_string_lossy().into_owned()
     }
 
-    fn command(&self) -> CommandBuilder {
+    fn command(&self, dir: Option<PathBuf>) -> CommandBuilder {
         let mut cmd = CommandBuilder::new(&self.program);
         cmd.args(&self.args);
-        if let Some(dirs) = directories::BaseDirs::new() {
-            cmd.cwd(dirs.home_dir());
+        let home = || directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_owned());
+        if let Some(dir) = dir.or_else(home) {
+            cmd.cwd(dir);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -154,6 +155,8 @@ pub fn preferred_shell(chosen: &str) -> Option<LocalShell> {
 pub fn spawn_local_shell(
     rt: &tokio::runtime::Handle,
     shell: LocalShell,
+    // The home folder if there is none.
+    dir: Option<PathBuf>,
     cols: usize,
     rows: usize,
     ctx: Repaint,
@@ -162,7 +165,7 @@ pub fn spawn_local_shell(
     let (evt_tx, evt_rx) = mpsc::channel(EVENT_CAPACITY);
     let task = rt.spawn(async move {
         let size = pty_size(cols as u32, rows as u32);
-        if let Err(err) = run(shell, size, cmd_rx, &evt_tx, &ctx).await {
+        if let Err(err) = run(shell, dir, size, cmd_rx, &evt_tx, &ctx).await {
             let _ = evt_tx.send(SshEvent::Error(format!("{err:#}"))).await;
         }
         let _ = evt_tx.send(SshEvent::Closed).await;
@@ -195,6 +198,7 @@ struct RunningShell {
 
 fn start(
     shell: &LocalShell,
+    dir: Option<PathBuf>,
     size: PtySize,
     evt_tx: mpsc::Sender<SshEvent>,
     ctx: Repaint,
@@ -206,7 +210,7 @@ fn start(
     let mut writer = pair.master.take_writer()?;
     let mut child = pair
         .slave
-        .spawn_command(shell.command())
+        .spawn_command(shell.command(dir))
         .with_context(|| format!("Failed to start {}", shell.program.display()))?;
     drop(pair.slave);
     let killer = child.clone_killer();
@@ -268,6 +272,7 @@ fn thread(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
 
 async fn run(
     shell: LocalShell,
+    dir: Option<PathBuf>,
     size: PtySize,
     mut cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
     evt_tx: &mpsc::Sender<SshEvent>,
@@ -280,7 +285,7 @@ async fn run(
         input,
         mut exited,
         output_ended,
-    } = tokio::task::spawn_blocking(move || start(&shell, size, events, repaint)).await??;
+    } = tokio::task::spawn_blocking(move || start(&shell, dir, size, events, repaint)).await??;
     let _ = evt_tx.send(SshEvent::Connected).await;
     ctx.request_repaint();
 
@@ -297,7 +302,7 @@ async fn run(
                     }
                 }
                 // Only sent to servers: local programs can already read local files.
-                Some(SshCommand::Attach(_)) => {}
+                Some(SshCommand::Attach(_) | SshCommand::Preview(_)) => {}
                 Some(SshCommand::Close) | None => break None,
             }
         }
@@ -368,7 +373,7 @@ mod tests {
 
     fn open(shell: LocalShell) -> (SshSession, TerminalState) {
         let rt = tokio::runtime::Handle::current();
-        let session = spawn_local_shell(&rt, shell, 100, 30, Repaint::new(|| {}));
+        let session = spawn_local_shell(&rt, shell, None, 100, 30, Repaint::new(|| {}));
         (session, TerminalState::new(100, 30))
     }
 

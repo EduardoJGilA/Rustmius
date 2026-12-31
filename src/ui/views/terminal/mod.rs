@@ -4,11 +4,13 @@ pub mod history_popover;
 pub mod search;
 pub mod snippets_popover;
 
+use crate::core::sftp::{MediaKind, media_kind};
 use crate::core::ssh::SshCommand;
 use crate::core::term_theme::TermTheme;
 use crate::core::terminal::paste_bytes;
 use crate::core::terminal::{DetectedLink, TerminalState, encode_mouse_event};
 use crate::i18n::Language;
+use crate::ui::components::popover::{MenuEntry, MenuIcon, render_context_menu};
 use crate::ui::media::icons::{self, IconStyle, regular};
 use crate::ui::theme::{self, hex};
 use alacritty_terminal::term::cell::Flags;
@@ -123,6 +125,29 @@ pub fn estimate_terminal_grid(ctx: &egui::Context, font_size: f32, avail: Vec2) 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What to do with the path that was right-clicked.
+pub enum PathAction {
+    /// Shows an image over the terminal.
+    Preview(String),
+    OpenSftp(String),
+    OpenTerminal(String),
+    /// Types the `cd` without running it: the program there may not be a shell.
+    InsertCd(String),
+}
+
+#[derive(Clone)]
+struct PathMenu {
+    open: bool,
+    pos: Pos2,
+    path: String,
+}
+
+#[derive(Default)]
+pub struct TerminalOutput {
+    pub resized: Option<(usize, usize)>,
+    pub path_action: Option<PathAction>,
+}
+
 pub fn render_terminal(
     ui: &mut Ui,
     terminal: &mut TerminalState,
@@ -140,7 +165,9 @@ pub fn render_terminal(
     active: bool,
     // Whether pasted images and dropped files can be uploaded to the server.
     can_attach: bool,
-) -> Option<(usize, usize)> {
+    // Whether its files can be browsed, which gives paths a context menu.
+    has_files: bool,
+) -> TerminalOutput {
     let font_id = FontId::monospace(font_size);
     let (cell_w, cell_h) = ui.fonts_mut(|f| {
         let w = f.glyph_width(&font_id, 'W');
@@ -282,6 +309,28 @@ pub fn render_terminal(
     let (mut held, mut last_cell): (Option<u8>, Option<(usize, usize)>) =
         ui.data(|d| d.get_temp(mouse_id)).unwrap_or_default();
     let reporting = mouse_mode && !read_only;
+    // Paths take the right click even from programs that capture the mouse, such as Claude Code.
+    let menu_id = response.id.with("terminal_path_menu");
+    let mut path_menu: Option<PathMenu> = ui.data(|d| d.get_temp(menu_id));
+    let right_button = ui.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_clicked());
+    let clicked_path = pointer_pos
+        .filter(|p| has_files && right_button && response.hovered() && grid_rect.contains(*p))
+        .and_then(|p| {
+            let (col, row) = pos_to_cell(p);
+            terminal.path_at(col, row).map(|path| (p, path))
+        });
+    let on_path = clicked_path.is_some();
+    if response.clicked_by(PointerButton::Secondary)
+        && let Some((pos, path)) = clicked_path
+    {
+        response.request_focus();
+        link_state.popover_open = false;
+        path_menu = Some(PathMenu {
+            open: true,
+            pos,
+            path,
+        });
+    }
     if reporting && (held.is_some() || (!shift_select && !ctrl_link_hovered)) {
         // A drag may end outside the terminal, where the nearest cell is reported.
         if let Some(pos) = ui.input(|i| i.pointer.latest_pos())
@@ -303,6 +352,9 @@ pub fn render_terminal(
                 (PointerButton::Middle, 1u8),
                 (PointerButton::Secondary, 2u8),
             ] {
+                if btn == PointerButton::Secondary && held.is_none() && on_path {
+                    continue;
+                }
                 if held.is_none() && ui.input(|i| i.pointer.button_pressed(btn)) {
                     send(code, true);
                     held = Some(code);
@@ -355,6 +407,8 @@ pub fn render_terminal(
             terminal.clear_selection();
             link_state.popover_open = false;
         }
+    } else if on_path {
+        // The menu opens instead of pasting.
     } else if response.clicked_by(PointerButton::Secondary) {
         if copy_on_select && !read_only {
             response.request_focus();
@@ -627,6 +681,10 @@ pub fn render_terminal(
                     modifiers,
                     ..
                 } if has_focus => {
+                    // Escape closes the menu, and must not also interrupt the program.
+                    if key == Key::Escape && path_menu.as_ref().is_some_and(|m| m.open) {
+                        continue;
+                    }
                     if modifiers.ctrl && modifiers.shift {
                         match key {
                             Key::C => {
@@ -732,6 +790,56 @@ pub fn render_terminal(
 
     ui.data_mut(|d| d.insert_temp(link_state_id, link_state));
 
+    let mut path_action = None;
+    if let Some(menu) = &mut path_menu {
+        let icon = |glyph| MenuIcon::Phosphor(glyph, IconStyle::Regular);
+        let connected = !cmd_tx.is_closed();
+        let (sftp, new_tab, insert_cd, copy, preview) = (
+            t!("ctx_sftp"),
+            t!("term_path_new_tab"),
+            t!("term_path_insert_cd"),
+            t!("term_path_copy"),
+            t!("sftp_ctx_preview"),
+        );
+        let mut entries = vec![
+            MenuEntry::item(0, icon(regular::FOLDER), &sftp, false),
+            MenuEntry::item(1, icon(regular::TERMINAL_WINDOW), &new_tab, false),
+            MenuEntry::item_enabled(
+                2,
+                icon(regular::CARET_RIGHT),
+                &insert_cd,
+                false,
+                connected && !read_only,
+            ),
+            MenuEntry::Separator,
+            MenuEntry::item(3, icon(regular::COPY), &copy, false),
+        ];
+        if matches!(media_kind(&menu.path), Some(MediaKind::Image)) {
+            let entry = MenuEntry::item_enabled(4, icon(regular::EYE), &preview, false, connected);
+            entries.insert(0, entry);
+        }
+        let clicked = render_context_menu(
+            ui.ctx(),
+            &format!("terminal_path_menu_{}", menu_id.value()),
+            menu.pos,
+            250.0,
+            &mut menu.open,
+            &entries,
+        );
+        let path = || menu.path.clone();
+        match clicked {
+            Some(0) => path_action = Some(PathAction::OpenSftp(path())),
+            Some(1) => path_action = Some(PathAction::OpenTerminal(path())),
+            Some(2) => path_action = Some(PathAction::InsertCd(path())),
+            Some(3) => ui.ctx().copy_text(path()),
+            Some(4) => path_action = Some(PathAction::Preview(path())),
+            _ => {}
+        }
+    }
+    if let Some(menu) = path_menu {
+        ui.data_mut(|d| d.insert_temp(menu_id, menu));
+    }
+
     // Scrollbar
     let (_display_offset, history_size, screen_lines) = terminal.scroll_info();
     if history_size > 0 {
@@ -831,7 +939,10 @@ pub fn render_terminal(
         }
     }
 
-    resized
+    TerminalOutput {
+        resized,
+        path_action,
+    }
 }
 
 fn segment_rect_for_row(
@@ -1592,6 +1703,80 @@ fn encode_key_event(key: Key, modifiers: egui::Modifiers, app_cursor: bool) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_clicking_a_path_offers_sftp_even_when_a_program_has_the_mouse() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut term = TerminalState::new(80, 24);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>, term: &mut TerminalState| {
+            time += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let theme = crate::core::term_theme::by_id("");
+                let output = render_terminal(
+                    ui,
+                    term,
+                    &cmd_tx,
+                    &mut Default::default(),
+                    &mut Vec::new(),
+                    theme,
+                    14.0,
+                    true,
+                    false,
+                    Language::En,
+                    false,
+                    false,
+                    true,
+                    false,
+                    true,
+                );
+                action = output.path_action.or(action.take());
+            });
+            output.textures_delta.clear();
+            action
+        };
+        let click = |button, pos, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![], &mut term);
+        term.feed_bytes(b"\x1b[?1000h\x1b[?1006h/etc/hosts and text");
+        let on_path = pos2(TERM_PAD + 20.0, TERM_PAD + 5.0);
+        frame(vec![Event::PointerMoved(on_path)], &mut term);
+        while cmd_rx.try_recv().is_ok() {}
+
+        let right = PointerButton::Secondary;
+        frame(vec![click(right, on_path, true)], &mut term);
+        frame(vec![click(right, on_path, false)], &mut term);
+        frame(vec![], &mut term);
+        frame(vec![], &mut term);
+        assert!(cmd_rx.try_recv().is_err(), "the program saw the click");
+
+        let first_item = on_path + vec2(40.0, 20.0);
+        frame(vec![Event::PointerMoved(first_item)], &mut term);
+        let left = PointerButton::Primary;
+        let pressed = frame(vec![click(left, first_item, true)], &mut term);
+        let action = frame(vec![click(left, first_item, false)], &mut term).or(pressed);
+        assert!(matches!(action, Some(PathAction::OpenSftp(p)) if p == "/etc/hosts"));
+
+        // Elsewhere the program still gets the button.
+        let off_path = pos2(TERM_PAD + 20.0, TERM_PAD + 200.0);
+        frame(vec![Event::PointerMoved(off_path)], &mut term);
+        frame(vec![], &mut term);
+        frame(vec![click(right, off_path, true)], &mut term);
+        assert!(cmd_rx.try_recv().is_ok());
+    }
 
     #[test]
     fn encodes_app_cursor_arrows_and_modifiers() {

@@ -3,6 +3,7 @@
 pub mod local;
 pub mod media;
 pub mod remote;
+pub mod search;
 
 pub use local::{
     default_local_dir, list_local_dir, local_chmod, local_copy, local_create_dir, local_delete,
@@ -10,6 +11,8 @@ pub use local::{
 };
 pub use media::{Attachment, AttachmentData, MediaKind, media_kind};
 pub use remote::{SftpCommand, SftpEvent, SftpHandle, spawn_sftp_session};
+
+pub use search::{SearchHit, SearchRequest, SearchResults, search_local};
 
 use chrono::{DateTime, Local};
 use std::cmp::Ordering;

@@ -1507,116 +1507,118 @@ async fn run_guest_loop<R, W>(
     let mut emit_closed = false;
     loop {
         tokio::select! {
-            frame = reader.read_frame(&mut recv) => {
-                match frame {
-                    Ok(Some(msg)) => match msg {
-                        WireMsg::Data(bytes) => {
-                            if evt_tx.send(SshEvent::Output(bytes)).await.is_err() {
-                                break;
-                            }
-                            ctx.request_repaint();
-                        }
-                        WireMsg::Resize { cols, rows } => {
-                            if let Some((cols, rows)) = validate_resize(cols, rows) {
-                                let mut guard =
-                                    room_state.lock().unwrap_or_else(|e| e.into_inner());
-                                match guard.as_mut() {
-                                    Some(rs) => rs.host_term_size = Some((cols, rows)),
-                                    None => {
+                    frame = reader.read_frame(&mut recv) => {
+                        match frame {
+                            Ok(Some(msg)) => match msg {
+                                WireMsg::Data(bytes) => {
+                                    if evt_tx.send(SshEvent::Output(bytes)).await.is_err() {
+                                        break;
+                                    }
+                                    ctx.request_repaint();
+                                }
+                                WireMsg::Resize { cols, rows } => {
+                                    if let Some((cols, rows)) = validate_resize(cols, rows) {
+                                        let mut guard =
+                                            room_state.lock().unwrap_or_else(|e| e.into_inner());
+                                        match guard.as_mut() {
+                                            Some(rs) => rs.host_term_size = Some((cols, rows)),
+                                            None => {
+                                                *guard = Some(RoomState {
+                                                    host_nickname: String::new(),
+                                                    host_github: None,
+                                                    peers: Vec::new(),
+                                                    my_mode: welcome_mode,
+                                                    host_term_size: Some((cols, rows)),
+                                                });
+                                            }
+                                        }
+                                        drop(guard);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                WireMsg::RoomState {
+                                    host_nickname,
+                                    host_github,
+                                    peers,
+                                } => {
+                                    let mut guard =
+                                        room_state.lock().unwrap_or_else(|e| e.into_inner());
+                                    let my_mode = guard
+                                        .as_ref()
+                                        .map(|rs| rs.my_mode)
+                                        .unwrap_or(welcome_mode);
+                                    let host_term_size =
+                                        guard.as_ref().and_then(|rs| rs.host_term_size);
+                                    *guard = Some(RoomState {
+                                        host_nickname,
+                                        host_github,
+                                        peers,
+                                        my_mode,
+                                        host_term_size,
+                                    });
+                                    drop(guard);
+                                    ctx.request_repaint();
+                                }
+                                WireMsg::ModeChanged { mode } => {
+                                    let mut guard =
+                                        room_state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(rs) = guard.as_mut() {
+                                        rs.my_mode = mode;
+                                    } else {
                                         *guard = Some(RoomState {
                                             host_nickname: String::new(),
                                             host_github: None,
                                             peers: Vec::new(),
-                                            my_mode: welcome_mode,
-                                            host_term_size: Some((cols, rows)),
+                                            my_mode: mode,
+                                            host_term_size: None,
                                         });
                                     }
+                                    drop(guard);
+                                    ctx.request_repaint();
                                 }
-                                drop(guard);
-                                ctx.request_repaint();
+                                WireMsg::Close => {
+                                    emit_closed = true;
+                                    break;
+                                }
+                                _ => {}
+                            },
+                            Ok(None) | Err(_) => {
+                                emit_closed = true;
+                                break;
                             }
                         }
-                        WireMsg::RoomState {
-                            host_nickname,
-                            host_github,
-                            peers,
-                        } => {
-                            let mut guard =
-                                room_state.lock().unwrap_or_else(|e| e.into_inner());
-                            let my_mode = guard
-                                .as_ref()
-                                .map(|rs| rs.my_mode)
-                                .unwrap_or(welcome_mode);
-                            let host_term_size =
-                                guard.as_ref().and_then(|rs| rs.host_term_size);
-                            *guard = Some(RoomState {
-                                host_nickname,
-                                host_github,
-                                peers,
-                                my_mode,
-                                host_term_size,
-                            });
-                            drop(guard);
-                            ctx.request_repaint();
-                        }
-                        WireMsg::ModeChanged { mode } => {
-                            let mut guard =
-                                room_state.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(rs) = guard.as_mut() {
-                                rs.my_mode = mode;
-                            } else {
-                                *guard = Some(RoomState {
-                                    host_nickname: String::new(),
-                                    host_github: None,
-                                    peers: Vec::new(),
-                                    my_mode: mode,
-                                    host_term_size: None,
-                                });
+                    }
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(SshCommand::Data(bytes)) => {
+                                let is_rw = room_state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                                    .is_some_and(|rs| rs.my_mode == ShareMode::Rw);
+                                if !is_rw {
+                                    continue;
+                                }
+                                if write_frame(&mut send, &WireMsg::Data(bytes)).await.is_err() {
+                                    emit_closed = true;
+                                    break;
+                                }
                             }
-                            drop(guard);
-                            ctx.request_repaint();
+                            // Host is authoritative for PTY dimensions; never send guest Resize upstream.
+                            Some(
+         SshCommand::Resize { .. } | SshCommand::Attach(_) | SshCommand::Preview(_),
+        ) => continue,
+                            Some(SshCommand::Close) | None => {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    write_frame(&mut send, &WireMsg::Close),
+                                )
+                                .await;
+                                break;
+                            }
                         }
-                        WireMsg::Close => {
-                            emit_closed = true;
-                            break;
-                        }
-                        _ => {}
-                    },
-                    Ok(None) | Err(_) => {
-                        emit_closed = true;
-                        break;
                     }
                 }
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(SshCommand::Data(bytes)) => {
-                        let is_rw = room_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .is_some_and(|rs| rs.my_mode == ShareMode::Rw);
-                        if !is_rw {
-                            continue;
-                        }
-                        if write_frame(&mut send, &WireMsg::Data(bytes)).await.is_err() {
-                            emit_closed = true;
-                            break;
-                        }
-                    }
-                    // Host is authoritative for PTY dimensions; never send guest Resize upstream.
-                    Some(SshCommand::Resize { .. } | SshCommand::Attach(_)) => continue,
-                    Some(SshCommand::Close) | None => {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(300),
-                            write_frame(&mut send, &WireMsg::Close),
-                        )
-                        .await;
-                        break;
-                    }
-                }
-            }
-        }
     }
     if emit_closed {
         let _ = evt_tx.send(SshEvent::Closed).await;

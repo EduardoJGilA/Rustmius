@@ -155,7 +155,10 @@ impl Inner {
                 });
             }
             // Only answers to commands this app does not send.
-            SftpEvent::Preview { .. } | SftpEvent::TextSaved { .. } | SftpEvent::OpenUrl(_) => {}
+            SftpEvent::Preview { .. }
+            | SftpEvent::TextSaved { .. }
+            | SftpEvent::OpenUrl(_)
+            | SftpEvent::Arrived { .. } => {}
             SftpEvent::OpError(e) => {
                 self.transfer_over();
                 self.discard_download();

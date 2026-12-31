@@ -2,6 +2,7 @@
 
 use super::local::local_delete;
 use super::media;
+use super::search::{SearchRequest, search_remote};
 use super::{FileEntry, format_perms, parse_id_name_map};
 use crate::core::ssh::{
     SshEvent, connect_authenticated, detect_remote_os, should_detect_remote_os,
@@ -37,6 +38,9 @@ const SFTP_EVENT_CHANNEL_CAPACITY: usize = 128;
 #[derive(Debug)]
 pub enum SftpCommand {
     ListDir(String),
+    /// Opens a folder typed by the user, or the one holding that file. `~` is the home folder.
+    GoTo(String),
+    Search(SearchRequest),
     CreateDir {
         path: String,
         refresh_dir: String,
@@ -98,6 +102,11 @@ pub enum SftpEvent {
     Listing {
         path: String,
         entries: Vec<FileEntry>,
+    },
+    /// Answer to `GoTo`, followed by the listing of `dir`.
+    Arrived {
+        dir: String,
+        select: Option<String>,
     },
     ListError {
         path: String,
@@ -272,13 +281,41 @@ async fn run_sftp(
         .map(|s| parse_id_name_map(&s))
         .unwrap_or_default();
 
-    send_remote_listing(&sftp, home, &remote_users, &remote_groups, &evt_tx, &ctx).await;
+    send_remote_listing(
+        &sftp,
+        home.clone(),
+        &remote_users,
+        &remote_groups,
+        &evt_tx,
+        &ctx,
+    )
+    .await;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             SftpCommand::ListDir(path) => {
                 send_remote_listing(&sftp, path, &remote_users, &remote_groups, &evt_tx, &ctx)
                     .await;
+            }
+            SftpCommand::GoTo(typed) => match resolve(&sftp, &typed, &home).await {
+                Ok((dir, select)) => {
+                    let arrived = SftpEvent::Arrived {
+                        dir: dir.clone(),
+                        select,
+                    };
+                    let _ = evt_tx.send(arrived).await;
+                    send_remote_listing(&sftp, dir, &remote_users, &remote_groups, &evt_tx, &ctx)
+                        .await;
+                }
+                Err(e) => {
+                    let _ = evt_tx
+                        .send(SftpEvent::OpError(format!("{typed}: {e}")))
+                        .await;
+                    ctx.request_repaint();
+                }
+            },
+            SftpCommand::Search(request) => {
+                previews.spawn(search_remote(sftp.clone(), request, ctx.clone()));
             }
             SftpCommand::CreateDir { path, refresh_dir } => {
                 if let Err(e) = sftp.create_dir(&path).await {
@@ -535,6 +572,25 @@ async fn send_remote_listing(
         }
     }
     ctx.request_repaint();
+}
+
+/// The folder to open for a typed path and, if it was a file, the name to select there.
+pub(crate) async fn resolve(
+    sftp: &SftpSession,
+    typed: &str,
+    home: &str,
+) -> Result<(String, Option<String>)> {
+    let path = match typed.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => typed.to_string(),
+    };
+    if sftp.metadata(&path).await?.is_dir() {
+        return Ok((sftp.canonicalize(&path).await?, None));
+    }
+    // Only the folder is resolved: the file may be a link, and its own name is what is listed.
+    let (dir, name) = path.rsplit_once('/').unwrap_or((home, &path));
+    let dir = if dir.is_empty() { "/" } else { dir };
+    Ok((sftp.canonicalize(dir).await?, Some(name.to_string())))
 }
 
 async fn list_remote_dir(
